@@ -1,12 +1,15 @@
 """Assemble bounded packets from CRC-checked Ogg pages."""
 
+import fcntl
 import os
 import shutil
 import struct
 import tempfile
+import threading
 import zlib
 from array import array
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -1274,3 +1277,501 @@ def clip_opus(read_at, length, windows, destination):
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
         raise OggError('clip_opus failed while assembling clips') from error
+
+
+# ---------------------------------------------------------------------------
+# Ogg disk inbox (ogg.open_inbox)
+#
+# A durable directory-based exchange between one recorder process (which
+# appends raw Ogg pages under a global commit index) and one transcription
+# process (which peeks and acknowledges reassembled packets).  The committed
+# state file is the single commit point: packet payload files are written
+# before it is atomically replaced, and acknowledged payload files are removed
+# afterwards, so the directory never retains acknowledged history and its
+# regular-file footprint stays bounded by the unacknowledged backlog.
+# ---------------------------------------------------------------------------
+
+INBOX_MAGIC = b'OGIB'
+INBOX_VERSION = 1
+INBOX_STATE_NAME = 'state.bin'
+INBOX_LOCK_NAME = 'inbox.lock'
+INBOX_PACKETS_DIR = 'packets'
+INBOX_STREAM_LIMIT = 2
+INBOX_PAGE_LIMIT = 4096
+_INBOX_STATE_HEADER = struct.Struct('<QQQqq')
+_INBOX_STREAM_HEADER = struct.Struct('<IIBI')
+_INBOX_DELIVERY_HEADER = struct.Struct('<QIIqII')
+
+
+@dataclass(frozen=True)
+class _DeliveryRecord:
+    delivery: int
+    serial: int
+    page: int
+    granule: int  # -1 means "no time stamp" (Packet.granule is None)
+    length: int
+    crc: int
+
+
+@dataclass
+class _InboxState:
+    next_index: int = 0          # global append index expected next
+    next_delivery: int = 0       # delivery number assigned to the next packet
+    next_ack: int = 0            # delivery number of the earliest unacked packet
+    last_ack: int = -1           # most recent successfully acked delivery
+    last_index: int = -1         # most recent successfully committed append index
+    last_page: bytes | None = None
+    streams: dict = field(default_factory=dict)  # serial -> LogicalStream
+    deliveries: list = field(default_factory=list)  # active, completion ordered
+
+
+class _StateCursor:
+    """Little-endian bounded reader for the inbox state file."""
+
+    __slots__ = ('data', 'pos')
+
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def take(self, size):
+        if size < 0 or self.pos + size > len(self.data):
+            raise OggError('corrupt inbox state file')
+        chunk = self.data[self.pos:self.pos + size]
+        self.pos += size
+        return chunk
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return struct.unpack('<H', self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack('<I', self.take(4))[0]
+
+    def u64(self):
+        return struct.unpack('<Q', self.take(8))[0]
+
+    def i64(self):
+        return struct.unpack('<q', self.take(8))[0]
+
+
+def _encode_inbox_state(state):
+    out = bytearray()
+    out += INBOX_MAGIC
+    out.append(INBOX_VERSION)
+    out.append(0)  # flags
+    out += _INBOX_STATE_HEADER.pack(state.next_index, state.next_delivery,
+                                    state.next_ack, state.last_ack,
+                                    state.last_index)
+    last_page = state.last_page or b''
+    out += struct.pack('<I', len(last_page))
+    out += last_page
+    out += struct.pack('<H', len(state.streams))
+    for serial, stream in state.streams.items():
+        pending = bytes(stream.pending)
+        out += _INBOX_STREAM_HEADER.pack(serial, stream.sequence,
+                                         1 if stream.ended else 0, len(pending))
+        out += pending
+    out += struct.pack('<I', len(state.deliveries))
+    for record in state.deliveries:
+        out += _INBOX_DELIVERY_HEADER.pack(record.delivery, record.serial,
+                                           record.page, record.granule,
+                                           record.length, record.crc)
+    return bytes(out)
+
+
+def _decode_inbox_state(data):
+    if len(data) < 6 or data[:4] != INBOX_MAGIC:
+        raise OggError('invalid inbox state file magic')
+    cursor = _StateCursor(data)
+    cursor.take(4)
+    version = cursor.u8()
+    flags = cursor.u8()
+    if version != INBOX_VERSION or flags != 0:
+        raise OggError('unsupported inbox state version')
+    next_index, next_delivery, next_ack, last_ack, last_index = _INBOX_STATE_HEADER.unpack(
+        cursor.take(_INBOX_STATE_HEADER.size))
+    last_page_len = cursor.u32()
+    if last_page_len > INBOX_PAGE_LIMIT * HEADER.size + 255 + (255 * 255):
+        raise OggError('corrupt inbox state: last page too large')
+    last_page = cursor.take(last_page_len) if last_page_len else None
+    stream_count = cursor.u16()
+    if stream_count > INBOX_STREAM_LIMIT:
+        raise OggError('corrupt inbox state: too many streams')
+    streams = {}
+    for _ in range(stream_count):
+        serial, sequence, ended, pending_len = _INBOX_STREAM_HEADER.unpack(
+            cursor.take(_INBOX_STREAM_HEADER.size))
+        pending = cursor.take(pending_len)
+        streams[serial] = LogicalStream(sequence=sequence, ended=bool(ended),
+                                        pending=bytearray(pending))
+    delivery_count = cursor.u32()
+    deliveries = []
+    for _ in range(delivery_count):
+        delivery, serial, page, granule, length, crc = _INBOX_DELIVERY_HEADER.unpack(
+            cursor.take(_INBOX_DELIVERY_HEADER.size))
+        deliveries.append(_DeliveryRecord(delivery, serial, page, granule, length, crc))
+    if cursor.pos != len(data):
+        raise OggError('trailing bytes in inbox state file')
+    state = _InboxState(next_index=next_index, next_delivery=next_delivery,
+                        next_ack=next_ack, last_ack=last_ack,
+                        last_index=last_index, last_page=last_page,
+                        streams=streams, deliveries=deliveries)
+    if deliveries and deliveries[0].delivery != next_ack:
+        raise OggError('corrupt inbox state: ack cursor mismatch')
+    return state
+
+
+def _load_inbox_state(directory):
+    path = os.path.join(directory, INBOX_STATE_NAME)
+    try:
+        with open(path, 'rb') as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return _InboxState()
+    except OSError as error:
+        raise OggError('cannot read inbox state') from error
+    return _decode_inbox_state(data)
+
+
+def _fsync_directory(directory):
+    flags = os.O_RDONLY
+    if hasattr(os, 'O_DIRECTORY'):
+        flags |= os.O_DIRECTORY
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_write(path, data):
+    """Durably replace ``path`` with ``data`` via a same-directory temp file."""
+    directory = os.path.dirname(path) or '.'
+    descriptor, temporary = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.',
+                                              suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(directory)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _packet_path(directory, delivery):
+    return os.path.join(directory, INBOX_PACKETS_DIR, f'd-{delivery}.pkt')
+
+
+def _sweep_temporary_files(directory):
+    """Remove leftover atomic-write temp files (a crashed writer leaves these)."""
+    for base in (directory, os.path.join(directory, INBOX_PACKETS_DIR)):
+        try:
+            names = os.listdir(base)
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if name.endswith('.tmp'):
+                try:
+                    os.unlink(os.path.join(base, name))
+                except FileNotFoundError:
+                    pass
+
+
+def _garbage_collect_packets(directory, state):
+    """Delete packet payload files no longer referenced by committed state.
+
+    Acknowledged packets are removed from the active state before their file
+    is unlinked; orphans from a crash between the state commit and the unlink
+    (or between a packet write and the state commit) are reclaimed here.
+    """
+    packets_directory = os.path.join(directory, INBOX_PACKETS_DIR)
+    try:
+        names = os.listdir(packets_directory)
+    except FileNotFoundError:
+        return
+    live = {record.delivery for record in state.deliveries}
+    for name in names:
+        if not (name.startswith('d-') and name.endswith('.pkt')):
+            continue
+        number = name[2:-4]
+        if not number.isdigit() or int(number) in live:
+            continue
+        try:
+            os.unlink(os.path.join(packets_directory, name))
+        except FileNotFoundError:
+            pass
+
+
+def _parse_single_page(page):
+    """Validate one exactly-sized raw Ogg page using the ``packets`` rules."""
+    if len(page) < HEADER.size:
+        raise OggError('truncated Ogg page header')
+    raw_header = page[:HEADER.size]
+    magic, version, flags, granule, serial, sequence, expected_crc, segment_count = \
+        HEADER.unpack(raw_header)
+    if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+        raise OggError('invalid Ogg page header')
+    lacing_start = HEADER.size
+    lacing = page[lacing_start:lacing_start + segment_count]
+    if len(lacing) != segment_count:
+        raise OggError('truncated Ogg lacing table')
+    payload_length = sum(lacing)
+    payload_start = lacing_start + segment_count
+    payload_end = payload_start + payload_length
+    payload = page[payload_start:payload_end]
+    if len(payload) != payload_length:
+        raise OggError('truncated Ogg page payload')
+    if len(page) != payload_end:
+        raise OggError('append accepts exactly one complete Ogg page')
+    if checksum(raw_header[:22] + b'\0' * 4 + raw_header[26:] + lacing + payload) != expected_crc:
+        raise OggError('Ogg page checksum mismatch')
+    return flags, granule, serial, sequence, lacing, payload
+
+
+class Inbox:
+    """A durable multi-process Ogg page receiving box.
+
+    Instances are bound to one directory and one role usage pattern; every
+    operation reloads the committed state from disk and takes an advisory
+    file lock, so a long-lived transcriber instance observes pages committed
+    by a recorder process that exited and restarted.
+    """
+
+    def __init__(self, directory, lock_fd):
+        self.directory = directory
+        self._lock_fd = lock_fd
+        self._thread_lock = threading.RLock()
+        self._closed = False
+
+    @contextmanager
+    def _locked(self):
+        if self._closed:
+            raise OggError('inbox instance is closed')
+        with self._thread_lock:
+            if self._closed:
+                raise OggError('inbox instance is closed')
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise OggError('could not lock the inbox directory') from error
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+    def _recover_on_open(self):
+        with self._locked():
+            state = _load_inbox_state(self.directory)
+            _sweep_temporary_files(self.directory)
+            _garbage_collect_packets(self.directory, state)
+
+    def append(self, index, page):
+        """Commit exactly one raw Ogg page under the recorder's global index.
+
+        ``index`` must be the next contiguous commit index, or the most recent
+        successful index together with the exact original page bytes (an
+        idempotent retry).  Any validation or ordering failure rejects the
+        whole call without advancing the commit cursor.
+        """
+        try:
+            if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                raise OggError('append index must be a non-negative integer')
+            if not isinstance(page, (bytes, bytearray, memoryview)):
+                raise OggError('append page must be a bytes object')
+            page = bytes(page)
+            with self._locked():
+                state = _load_inbox_state(self.directory)
+                _sweep_temporary_files(self.directory)
+                _garbage_collect_packets(self.directory, state)
+
+                # Idempotent retry of the most recent successful submission.
+                if (index == state.last_index and state.last_page is not None
+                        and page == state.last_page):
+                    return None
+
+                if index != state.next_index:
+                    if index == state.last_index:
+                        raise OggError('retry of the last append must use its original bytes')
+                    raise OggError('append index is a gap or is too old')
+                if state.next_index >= INBOX_PAGE_LIMIT:
+                    raise OggError('inbox has reached its 4096-page limit')
+
+                flags, granule, serial, sequence, lacing, payload = _parse_single_page(page)
+
+                stream = state.streams.get(serial)
+                if stream is None:
+                    if not (flags & BOS) or sequence != 0:
+                        raise OggError('a new stream must start with a BOS page numbered 0')
+                    if len(state.streams) >= INBOX_STREAM_LIMIT:
+                        raise OggError('an inbox holds at most two distinct stream serials')
+                    stream = LogicalStream()
+                    state.streams[serial] = stream
+                elif flags & BOS:
+                    raise OggError('BOS page for a stream serial already in the inbox')
+
+                # Same per-page sequence/continuation/segment/packet-cap rules
+                # as ogg.packets; consume mutates only the in-memory state,
+                # which is discarded entirely if this call fails.
+                completed = stream.consume(flags, sequence, lacing, payload)
+                if not completed and granule != -1:
+                    raise OggError('granule without a complete packet')
+
+                new_items = []
+                for position, packet_bytes in enumerate(completed):
+                    packet_granule = (granule
+                                      if position == len(completed) - 1 and granule >= 0
+                                      else -1)
+                    delivery = state.next_delivery + len(new_items)
+                    record = _DeliveryRecord(
+                        delivery=delivery, serial=serial, page=sequence,
+                        granule=packet_granule, length=len(packet_bytes),
+                        crc=zlib.crc32(packet_bytes) & UINT32_MAX)
+                    new_items.append((record, packet_bytes))
+
+                # Payload files are durable and named by their delivery id
+                # before the state commit that publishes the delivery records.
+                for record, packet_bytes in new_items:
+                    _atomic_write(_packet_path(self.directory, record.delivery), packet_bytes)
+
+                state.next_index = index + 1
+                state.last_index = index
+                state.last_page = page
+                state.deliveries.extend(record for record, _packet in new_items)
+                state.next_delivery += len(new_items)
+                _atomic_write(os.path.join(self.directory, INBOX_STATE_NAME),
+                              _encode_inbox_state(state))
+            return None
+        except OggError:
+            raise
+        except OSError as error:
+            raise OggError('inbox append failed while persisting the page') from error
+
+    def peek(self):
+        """Return ``(delivery, Packet)`` for the earliest unacked packet.
+
+        Returns ``None`` when no complete packet is waiting.  Repeated calls
+        return the same packet until it is acknowledged.  State is read from
+        disk on every call, so commits from other processes are visible.
+        """
+        try:
+            with self._locked():
+                state = _load_inbox_state(self.directory)
+                _sweep_temporary_files(self.directory)
+                _garbage_collect_packets(self.directory, state)
+                if not state.deliveries:
+                    return None
+                record = state.deliveries[0]
+                try:
+                    with open(_packet_path(self.directory, record.delivery), 'rb') as handle:
+                        data = handle.read()
+                except OSError as error:
+                    raise OggError('an inbox packet payload is unreadable') from error
+                if (len(data) != record.length
+                        or (zlib.crc32(data) & UINT32_MAX) != record.crc):
+                    raise OggError('an inbox packet failed its integrity check')
+                granule = None if record.granule < 0 else record.granule
+                packet = Packet(serial=record.serial, page=record.page,
+                                data=data, granule=granule)
+                return record.delivery, packet
+        except OggError:
+            raise
+        except OSError as error:
+            raise OggError('inbox peek failed while reading state') from error
+
+    def ack(self, delivery):
+        """Acknowledge the earliest unacked delivery.
+
+        The most recent successful acknowledgement may be retried with its
+        original delivery number; every other acknowledgement is rejected.
+        """
+        try:
+            if isinstance(delivery, bool) or not isinstance(delivery, int) or delivery < 0:
+                raise OggError('ack delivery must be a non-negative integer')
+            with self._locked():
+                state = _load_inbox_state(self.directory)
+                _sweep_temporary_files(self.directory)
+                if delivery == state.next_ack:
+                    if (not state.deliveries
+                            or state.deliveries[0].delivery != delivery):
+                        raise OggError('ack does not match the earliest unconfirmed packet')
+                    state.deliveries.pop(0)
+                    state.next_ack += 1
+                    state.last_ack = delivery
+                    # The state replacement is the acknowledgement commit; the
+                    # payload file is reclaimed immediately afterwards.
+                    _atomic_write(os.path.join(self.directory, INBOX_STATE_NAME),
+                                  _encode_inbox_state(state))
+                    _garbage_collect_packets(self.directory, state)
+                    return None
+                if delivery == state.last_ack:
+                    # Lost-result retry of the last successful acknowledgement:
+                    # make sure its payload is reclaimed and report success.
+                    _garbage_collect_packets(self.directory, state)
+                    return None
+                raise OggError('ack only confirms the earliest unconfirmed delivery')
+        except OggError:
+            raise
+        except OSError as error:
+            raise OggError('inbox ack failed while persisting the acknowledgement') from error
+
+    def close(self):
+        """Release this instance's resources.  Committed work needs no close."""
+        with self._thread_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+
+def open_inbox(directory):
+    """Open (or reopen) the durable Ogg page inbox rooted at ``directory``.
+
+    The directory is prepared by the caller and is empty on first use; all
+    inbox data lives beneath it and survives process exit.  One recorder and
+    one transcriber may each keep their own instance open on the same machine.
+    Every open, read or commit failure is reported as :class:`OggError`.
+    """
+    if isinstance(directory, os.PathLike):
+        directory = os.fspath(directory)
+    if not isinstance(directory, str) or not directory:
+        raise OggError('open_inbox requires a directory path')
+    directory = os.path.abspath(directory)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        os.makedirs(os.path.join(directory, INBOX_PACKETS_DIR), exist_ok=True)
+        lock_fd = os.open(os.path.join(directory, INBOX_LOCK_NAME),
+                          os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as error:
+        raise OggError('could not open the inbox directory') from error
+    inbox = Inbox(directory, lock_fd)
+    try:
+        inbox._recover_on_open()
+    except BaseException:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        raise
+    return inbox
