@@ -21,3 +21,16 @@ python3 -B demo.py
 ```
 
 The demo delivers lengths 3, 260, 0 and 2, then alters the final page and rejects its CRC while retaining the previously completed auxiliary packet.
+
+## Opus listening clips
+
+`ogg.clip_opus(read_at, length, windows, destination)` cuts 1–8 sample-accurate, independently playable `1.ogg … N.ogg` segments from one Ogg Opus recording delivered through the random-access `read_at(offset, size)` archive interface (short reads and `OSError` are translated to `OggError`). `length` is the recording byte count.
+
+The supported profile is a single logical stream with OpusHead version 1, channel mapping family 0 and one or two channels, timeline counted from decoded sample 0, at most 32 MiB / 4096 pages, OpusTags up to 64 KiB and audio packets up to 4096 bytes. The whole volume is validated before anything is published: every Ogg page CRC, the OpusHead/OpusTags packets, Opus packet TOC durations (codes 0–3, including multi-frame packets) and every granule position against the packet durations. A missing EOS page, a non-final granule that disagrees with the completed packet durations, or an EOS end trim larger than the last audio packet is rejected. The audible range is `[pre-skip, EOS granule)` in decoded 48 kHz coordinates.
+
+Each `windows` entry is an integer `[start, end)` interval in that audible timeline (0 is the first audible sample); overlaps are allowed and outputs follow input order. A clip keeps one contiguous run of the source's complete, byte-identical audio packets: it starts at the packet covering `start − 3840` decoded samples when enough history exists (otherwise at the first audio packet, giving at least 3840 samples of decoder pre-roll where available) and ends with the packet containing the interval's last sample. The output keeps the original OpusTags and the original OpusHead bytes except for a recomputed `pre-skip`; its own `pre-skip` and EOS granule are chosen so a standard player plays exactly the requested interval, with every sample outside it discarded.
+
+Validation is streaming and metadata-compact (packet locations plus CRC-32, no retained audio payloads). One validation pass reads every source byte once; delivery reads each union packet at most once and confirms the read-back CRC against the pass-1 value, so a switched archive copy at the same offsets is detected. Total bytes requested through `read_at` stay within twice `length`, and new Python allocation peak stays well under 3 MiB. Clips are rendered into a private staging directory next to `destination`, each re-parsed against the Opus timing contract, and the directory is renamed into place only after the whole batch passes; any failure removes the staging area and raises `OggError`, leaving no `destination` (an existing destination is never overwritten, and the same path can be retried with a correct source).
+
+`test_clip_opus.py` plus the spec-accurate synthetic builder `opus_fixture.py` cover the acceptance scenario (non-zero pre-skip, code-3 multi-frame packets, legal EOS tail trim, two overlapping non-packet-aligned windows, byte-identical packets/pre-roll/endpoints), the CRC-preserving illegal-EOS mutation and restore-retry, the >3 MiB overlapping cut with read-budget and `tracemalloc` peak checks, limit boundaries, reader failures/copy-switch detection and destination rules.
+

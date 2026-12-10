@@ -1,7 +1,12 @@
 """Assemble bounded packets from CRC-checked Ogg pages."""
 
+import os
+import shutil
 import struct
+import tempfile
 import zlib
+from array import array
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -602,3 +607,670 @@ def fetch_exchange(catalog, read_at, serial, ordinal):
     if len(data) != entry['length'] or (zlib.crc32(data) & UINT32_MAX) != entry['crc']:
         raise OggError('fetched packet does not match the catalog')
     return data
+
+
+# ---------------------------------------------------------------------------
+# Ogg Opus listening clips (ogg.clip_opus)
+# ---------------------------------------------------------------------------
+
+OPUS_RATE = 48000
+CLIP_VOLUME_LIMIT = 32 << 20
+CLIP_PAGE_LIMIT = 4096
+OPUS_TAGS_LIMIT = 64 << 10
+OPUS_AUDIO_PACKET_LIMIT = 4096
+CLIP_WINDOW_LIMIT = 8
+OPUS_PREROLL_SAMPLES = 3840
+OPUS_HEAD_MAGIC = b'OpusHead'
+OPUS_TAGS_MAGIC = b'OpusTags'
+
+# Samples per frame at 48 kHz indexed by the five-bit TOC configuration
+# (RFC 6716 Table 2).  The configuration index's low two bits select the
+# frame duration inside each mode/bandwidth group.
+_OPUS_FRAME_SAMPLES = (
+    480, 960, 1920, 2880,          # 0..3   SILK NB    10/20/40/60 ms
+    480, 960, 1920, 2880,          # 4..7   SILK MB
+    480, 960, 1920, 2880,          # 8..11  SILK WB
+    480, 960,                       # 12..13 Hybrid SWB 10/20 ms
+    480, 960,                       # 14..15 Hybrid FB  10/20 ms
+    120, 240, 480, 960,            # 16..19 CELT NB    2.5/5/10/20 ms
+    120, 240, 480, 960,            # 20..23 CELT WB
+    120, 240, 480, 960,            # 24..27 CELT SWB
+    120, 240, 480, 960,            # 28..31 CELT FB
+)
+
+
+def _opus_packet_duration(packet):
+    """Decode only the TOC of an Opus packet and return its 48 kHz samples."""
+    if len(packet) < 1:
+        raise OggError('empty Opus audio packet')
+    per_frame = _OPUS_FRAME_SAMPLES[packet[0] >> 3]
+    code = packet[0] & 3
+    if code == 0:
+        frames = 1
+    elif code in (1, 2):
+        frames = 2
+    else:
+        if len(packet) < 2:
+            raise OggError('truncated Opus multi-frame packet')
+        # RFC 6716 numbers bit 0 as the most significant bit, so the frame
+        # count M in bits 2..7 is the low six bits of the second byte.
+        frames = packet[1] & 0x3F
+        if frames == 0:
+            raise OggError('Opus multi-frame packet declares zero frames')
+    duration = per_frame * frames
+    if duration > OPUS_RATE * 120 // 1000:  # packets are at most 120 ms
+        raise OggError('Opus packet duration exceeds the 120 ms limit')
+    return duration
+
+
+class _ArchiveReader:
+    """Positional ``read_at`` adapter with exact-fill and error translation."""
+
+    def __init__(self, read_at):
+        if not callable(read_at):
+            raise OggError('read_at must be callable')
+        self.read_at = read_at
+
+    def exact(self, offset, size):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise OggError('invalid archive read offset')
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise OggError('invalid archive read size')
+        if size == 0:
+            return b''
+        result = bytearray()
+        position = offset
+        remaining = size
+        while remaining:
+            try:
+                chunk = self.read_at(position, remaining)
+            except OSError as error:
+                raise OggError('archive read failed') from error
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                raise OggError('read_at must return bytes')
+            chunk = bytes(chunk)
+            if not chunk:
+                raise OggError('short read from archive')
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            result.extend(chunk)
+            taken = len(chunk)
+            position += taken
+            remaining -= taken
+        return bytes(result)
+
+
+class _OpusVolume:
+    """Compact validation index: no audio payload bytes are retained."""
+
+    __slots__ = ('serial', 'head', 'pre_skip', 'tags', 'eos_granule',
+                 'bounds', 'crcs', 'run_start', 'run_off', 'run_len',
+                 'pages', 'audio_count')
+
+    def __init__(self):
+        self.serial = None
+        self.head = None
+        self.pre_skip = None
+        self.tags = None
+        self.eos_granule = None
+        # bounds[k] is the decoded start sample of audio packet k; the final
+        # appended value is the total decoded sample count D.
+        self.bounds = array('Q')
+        self.crcs = array('I')       # CRC-32 of each complete audio packet
+        self.run_start = array('I')  # first run index of packet k (+sentinel)
+        self.run_off = array('I')     # absolute archive offset of a payload run
+        self.run_len = array('I')     # length of that run
+        self.pages = 0
+        self.audio_count = 0
+
+
+def _parse_opus_head(packet):
+    # Family 0 ID header is exactly 19 octets: magic(8), version(1),
+    # channels(1), pre-skip u16@10, input rate u32@12, output gain u16@16,
+    # mapping family u8@18 (RFC 7845 Figure 2).
+    if len(packet) != 19 or packet[:8] != OPUS_HEAD_MAGIC:
+        raise OggError('invalid OpusHead packet')
+    if packet[8] != 1:
+        raise OggError('unsupported OpusHead version')
+    if packet[9] not in (1, 2):
+        raise OggError('OpusHead must declare one or two channels')
+    pre_skip = struct.unpack_from('<H', packet, 10)[0]
+    if packet[18] != 0:
+        raise OggError('only Opus channel mapping family 0 is supported')
+    return pre_skip
+
+
+def _parse_opus_tags(packet):
+    if len(packet) > OPUS_TAGS_LIMIT:
+        raise OggError('OpusTags exceeds the 64 KiB limit')
+    if len(packet) < 16 or packet[:8] != OPUS_TAGS_MAGIC:
+        raise OggError('invalid OpusTags packet')
+    pos = 8
+    vendor_length = struct.unpack_from('<I', packet, pos)[0]
+    pos += 4
+    if vendor_length > len(packet) - pos:
+        raise OggError('truncated OpusTags vendor string')
+    pos += vendor_length
+    if pos + 4 > len(packet):
+        raise OggError('truncated OpusTags comment count')
+    comment_count = struct.unpack_from('<I', packet, pos)[0]
+    pos += 4
+    for _ in range(comment_count):
+        if pos + 4 > len(packet):
+            raise OggError('truncated OpusTags comment')
+        comment_length = struct.unpack_from('<I', packet, pos)[0]
+        pos += 4
+        if comment_length > len(packet) - pos:
+            raise OggError('truncated OpusTags comment value')
+        pos += comment_length
+    # Some muxers (notably libopusenc) append zero padding to the comment
+    # packet; tolerate only all-zero trailing octets, reject other trailing
+    # bytes as a malformed header.
+    if any(packet[pos:]):
+        raise OggError('trailing bytes in OpusTags')
+
+
+def _scan_opus_volume(reader, length, *, max_pages=CLIP_PAGE_LIMIT, check_crc=True):
+    """Validate a complete Ogg Opus recording through ``read_at``.
+
+    Pages are CRC-checked, the two header packets and every audio packet are
+    structurally checked, and every granule position is reconciled with the
+    TOC-derived packet durations.  The returned index locates every audio
+    packet and records its CRC without keeping its bytes.  ``check_crc=False``
+    is used for the cheap post-render timing gate on pages this module itself
+    just checksummed while writing.
+    """
+    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+        raise OggError('length must be a positive integer')
+    if length > CLIP_VOLUME_LIMIT:
+        raise OggError('recording exceeds the 32 MiB volume limit')
+
+    volume = _OpusVolume()
+    pos = 0
+    page_index = 0
+    sequence_next = 0
+    eos_seen = False
+    cum_samples = 0
+
+    # State for reassembling one packet that may span several pages.
+    pending = bytearray()
+    pending_crc = 0
+    pending_runs = []  # mutable [absolute_offset, length] runs for the open packet
+
+    while pos < length:
+        if max_pages is not None and page_index >= max_pages:
+            raise OggError('recording exceeds the 4096 page limit')
+
+        page_pos = pos
+        raw = reader.exact(page_pos, HEADER.size)
+        magic, version, flags, granule, serial, sequence, expected_crc, segment_count = HEADER.unpack(raw)
+        if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+            raise OggError('invalid Ogg page header')
+
+        lacing = reader.exact(page_pos + HEADER.size, segment_count)
+        payload_length = sum(lacing)
+        payload = reader.exact(page_pos + HEADER.size + segment_count, payload_length)
+        page_size = HEADER.size + segment_count + payload_length
+        if check_crc and checksum(raw[:22] + b'\0' * 4 + raw[26:] + lacing + payload) != expected_crc:
+            raise OggError('Ogg page checksum mismatch')
+
+        if page_index == 0:
+            if not (flags & BOS):
+                raise OggError('the first Ogg page must carry BOS')
+            volume.serial = serial
+        elif (flags & BOS) or serial != volume.serial:
+            raise OggError('the recording must be a single Opus logical stream')
+        if sequence != sequence_next:
+            raise OggError('Ogg page sequence number mismatch')
+        sequence_next = (sequence_next + 1) & 0xFFFFFFFF
+        page_index += 1
+        volume.pages = page_index
+        pos = page_pos + page_size
+
+        if bool(flags & CONTINUED) != bool(pending):
+            raise OggError('Ogg continuation flag does not match the open packet')
+
+        payload_base = page_pos + HEADER.size + segment_count
+        payload_cursor = 0
+        completions_on_page = 0
+        last_audio_end = None
+
+        for segment_length in lacing:
+            if payload_cursor + segment_length > len(payload):
+                raise OggError('Ogg lacing segment exceeds its page payload')
+            chunk_offset = payload_base + payload_cursor
+            chunk = payload[payload_cursor:payload_cursor + segment_length]
+            payload_cursor += segment_length
+
+            pending.extend(chunk)
+            pending_crc = zlib.crc32(chunk, pending_crc)
+            # Enforce the profile packet caps while reassembling so a malformed
+            # split packet cannot grow a large Python buffer before completion.
+            if volume.head is None:
+                packet_cap = 19  # family-0 OpusHead is exactly 19 octets
+            elif volume.tags is None:
+                packet_cap = OPUS_TAGS_LIMIT
+            else:
+                packet_cap = OPUS_AUDIO_PACKET_LIMIT
+            if len(pending) > packet_cap:
+                if volume.head is None:
+                    raise OggError('invalid OpusHead packet size')
+                if volume.tags is None:
+                    raise OggError('OpusTags exceeds the 64 KiB limit')
+                raise OggError('an Opus audio packet exceeds 4096 bytes')
+            if pending_runs and pending_runs[-1][0] + pending_runs[-1][1] == chunk_offset:
+                pending_runs[-1][1] += segment_length
+            else:
+                pending_runs.append([chunk_offset, segment_length])
+
+            if segment_length == 255:
+                # A 255 segment never terminates the packet.
+                continue
+
+            packet = bytes(pending)
+            packet_crc = pending_crc
+            runs = pending_runs
+            pending = bytearray()
+            pending_crc = 0
+            pending_runs = []
+            completions_on_page += 1
+
+            if volume.head is None:
+                volume.pre_skip = _parse_opus_head(packet)
+                volume.head = packet
+            elif volume.tags is None:
+                _parse_opus_tags(packet)
+                volume.tags = packet
+            else:
+                if len(packet) > OPUS_AUDIO_PACKET_LIMIT:
+                    raise OggError('an Opus audio packet exceeds 4096 bytes')
+                duration = _opus_packet_duration(packet)
+                k = volume.audio_count
+                volume.bounds.append(cum_samples)
+                volume.crcs.append(packet_crc & UINT32_MAX)
+                volume.run_start.append(len(volume.run_off))
+                for run_offset, run_length in runs:
+                    if run_offset > UINT32_MAX or run_length > UINT32_MAX:
+                        raise OggError('packet location exceeds the supported range')
+                    volume.run_off.append(run_offset)
+                    volume.run_len.append(run_length)
+                cum_samples += duration
+                volume.audio_count += 1
+                last_audio_end = cum_samples
+
+        if payload_cursor != payload_length:
+            raise OggError('Ogg payload does not match its lacing table')
+        if flags & EOS and pending:
+            raise OggError('EOS page ends with a partial packet')
+
+        if completions_on_page == 0:
+            if granule != -1:
+                raise OggError('a page completing no packet must use granule -1')
+        elif last_audio_end is not None:
+            if flags & EOS:
+                if granule < 0:
+                    raise OggError('invalid EOS granule position')
+                total_decoded = cum_samples
+                last_packet_duration = total_decoded - volume.bounds[-1]
+                end_trim = total_decoded - granule
+                if end_trim < 0 or end_trim > last_packet_duration:
+                    raise OggError('EOS granule contradicts the final audio packet duration')
+                if granule < volume.pre_skip:
+                    raise OggError('EOS granule is before the Opus pre-skip')
+                volume.eos_granule = granule
+            elif granule != last_audio_end:
+                raise OggError('non-final page granule contradicts its packet durations')
+        elif granule != 0:
+            # The page completes only OpusHead/OpusTags; RFC 7845 requires 0.
+            raise OggError('Opus header page granule must be zero')
+
+        if flags & EOS:
+            eos_seen = True
+            break
+
+    if not eos_seen:
+        raise OggError('recording has no end-of-stream page')
+    if volume.head is None or volume.tags is None:
+        raise OggError('recording is missing an OpusHead or OpusTags packet')
+    if volume.audio_count == 0 or volume.eos_granule is None:
+        raise OggError('recording contains no complete Opus audio')
+    if pos != length:
+        raise OggError('bytes remain after the EOS page')
+
+    volume.bounds.append(cum_samples)
+    volume.run_start.append(len(volume.run_off))
+    return volume
+
+
+def _lacing_segments(packet_length):
+    """Lacing segment lengths for one complete packet (Ogg segment rules)."""
+    segments = []
+    while packet_length >= 255:
+        segments.append(255)
+        packet_length -= 255
+    segments.append(packet_length)
+    return segments
+
+
+class _ClipWriter:
+    """Streams one output Ogg Opus clip to disk with exact clip timestamps."""
+
+    def __init__(self, path, serial, head, clip_pre_skip):
+        self.fh = open(path, 'wb')
+        self.serial = serial
+        self.sequence = 0
+        self.lacing = []
+        self.payload = bytearray()
+        self.clip_samples = 0
+        try:
+            clip_head = bytearray(head)
+            struct.pack_into('<H', clip_head, 10, clip_pre_skip)
+            clip_head = bytes(clip_head)
+            self._write_page(BOS, 0, _lacing_segments(len(clip_head)), clip_head)
+        except BaseException:
+            self.fh.close()
+            raise
+
+    def _write_page(self, flags, granule, lacing, payload):
+        page = bytearray(HEADER.pack(b'OggS', 0, flags, granule, self.serial,
+                                     self.sequence, 0, len(lacing)))
+        page.extend(lacing)
+        page.extend(payload)
+        struct.pack_into('<I', page, 22, checksum(page))
+        self.fh.write(page)
+        self.sequence = (self.sequence + 1) & 0xFFFFFFFF
+
+    def write_tags(self, tags):
+        segments = _lacing_segments(len(tags))
+        cursor = 0
+        first_page = True
+        while segments:
+            chunk = segments[:255]
+            segments = segments[255:]
+            chunk_payload = sum(chunk)
+            payload = tags[cursor:cursor + chunk_payload]
+            cursor += chunk_payload
+            continues = bool(segments)
+            if first_page:
+                flags = 0
+                first_page = False
+            else:
+                flags = CONTINUED
+            # A page that only carries a not-yet-completed header packet has
+            # no granule; the page completing OpusTags carries granule zero.
+            self._write_page(flags, -1 if continues else 0, chunk, payload)
+
+    def add_audio_packet(self, packet, duration):
+        segments = _lacing_segments(len(packet))
+        if len(self.lacing) + len(segments) > 255:
+            self._flush_page(False, self.clip_samples)
+        self.lacing.extend(segments)
+        self.payload.extend(packet)
+        self.clip_samples += duration
+
+    def finish(self, eos_granule):
+        self._flush_page(True, eos_granule)
+        self.fh.close()
+
+    def close(self):
+        if not self.fh.closed:
+            self.fh.close()
+
+    def _flush_page(self, eos, granule):
+        self._write_page(EOS if eos else 0, granule, self.lacing, bytes(self.payload))
+        self.lacing = []
+        self.payload = bytearray()
+
+
+def _read_indexed_packet(volume, reader, packet_index):
+    """Read one validated packet's runs back and confirm the validated CRC."""
+    parts = []
+    first_run = volume.run_start[packet_index]
+    last_run = volume.run_start[packet_index + 1]
+    for run_index in range(first_run, last_run):
+        parts.append(reader.exact(volume.run_off[run_index], volume.run_len[run_index]))
+    packet = b''.join(parts)
+    if (zlib.crc32(packet) & UINT32_MAX) != volume.crcs[packet_index]:
+        raise OggError('read-back packet bytes disagree with the validated recording')
+    return packet
+
+
+def _validate_windows(windows):
+    if not isinstance(windows, (list, tuple)) or not (1 <= len(windows) <= CLIP_WINDOW_LIMIT):
+        raise OggError('windows must contain between 1 and 8 intervals')
+    normalized = []
+    for window in windows:
+        if not isinstance(window, (list, tuple)) or len(window) != 2:
+            raise OggError('each window must be an integer [start, end) pair')
+        start, end = window
+        if isinstance(start, bool) or isinstance(end, bool):
+            raise OggError('window endpoints must be integers')
+        if not isinstance(start, int) or not isinstance(end, int):
+            raise OggError('window endpoints must be integers')
+        if start < 0 or end <= start:
+            raise OggError('window must satisfy 0 <= start < end')
+        normalized.append((start, end))
+    return normalized
+
+
+def _prepare_destination(destination):
+    if isinstance(destination, os.PathLike):
+        destination = os.fspath(destination)
+    if not isinstance(destination, str) or not destination:
+        raise OggError('destination must be a directory path')
+    if os.path.lexists(destination):
+        raise OggError('destination already exists and must not be overwritten')
+    parent = os.path.dirname(destination) or '.'
+    if not os.path.isdir(parent):
+        raise OggError('destination parent directory does not exist')
+    return destination, parent
+
+
+def _verify_rendered_clip(path, expected_pre_skip, expected_eos):
+    """Lightweight contract/timing gate for a clip this module just wrote.
+
+    Pages were checksummed while writing, so CRCs are not recomputed here;
+    the stream is re-parsed to confirm framing, header values and granule
+    rules, and that the clip carries exactly the planned pre-skip/EOS pair.
+    No per-packet index is retained, keeping the gate's memory bounded.
+    """
+    size = os.path.getsize(path)
+    handle = open(path, 'rb')
+
+    def file_read_at(offset, read_size):
+        handle.seek(offset)
+        return handle.read(read_size)
+
+    try:
+        reader = _ArchiveReader(file_read_at)
+        pos = 0
+        sequence_next = 0
+        serial = None
+        completed_packets = 0
+        pending = bytearray()
+        cum_samples = 0
+        last_packet_duration = None
+        observed_pre_skip = None
+        observed_eos = None
+
+        while pos < size:
+            raw = reader.exact(pos, HEADER.size)
+            magic, version, flags, granule, sid, sequence, _crc, segment_count = HEADER.unpack(raw)
+            if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+                raise OggError('rendered clip has an invalid Ogg page header')
+            lacing = reader.exact(pos + HEADER.size, segment_count)
+            payload_length = sum(lacing)
+            payload = reader.exact(pos + HEADER.size + segment_count, payload_length)
+            pos += HEADER.size + segment_count + payload_length
+
+            if serial is None:
+                if not (flags & BOS):
+                    raise OggError('rendered clip must start with BOS')
+                serial = sid
+            elif (flags & BOS) or sid != serial:
+                raise OggError('rendered clip must be a single logical stream')
+            if sequence != sequence_next:
+                raise OggError('rendered clip has a sequence mismatch')
+            sequence_next = (sequence_next + 1) & 0xFFFFFFFF
+
+            if bool(flags & CONTINUED) != bool(pending):
+                raise OggError('rendered clip has a continuation mismatch')
+
+            cursor = 0
+            completions = 0
+            last_audio_end = None
+            for segment_length in lacing:
+                pending.extend(payload[cursor:cursor + segment_length])
+                cursor += segment_length
+                if segment_length == 255:
+                    continue
+                packet = bytes(pending)
+                pending = bytearray()
+                completions += 1
+                if completed_packets == 0:
+                    observed_pre_skip = _parse_opus_head(packet)
+                    if observed_pre_skip != expected_pre_skip:
+                        raise OggError('rendered clip pre-skip does not match its plan')
+                elif completed_packets == 1:
+                    _parse_opus_tags(packet)
+                else:
+                    if len(packet) > OPUS_AUDIO_PACKET_LIMIT:
+                        raise OggError('rendered clip contains an oversized audio packet')
+                    duration = _opus_packet_duration(packet)
+                    cum_samples += duration
+                    last_packet_duration = duration
+                    last_audio_end = cum_samples
+                completed_packets += 1
+
+            if flags & EOS and pending:
+                raise OggError('rendered clip ends with a partial packet')
+
+            if completions == 0:
+                if granule != -1:
+                    raise OggError('rendered clip page without a packet needs granule -1')
+            elif last_audio_end is not None:
+                if flags & EOS:
+                    if granule < 0 or last_packet_duration is None:
+                        raise OggError('rendered clip has an invalid EOS granule')
+                    trim = cum_samples - granule
+                    if trim < 0 or trim > last_packet_duration:
+                        raise OggError('rendered clip EOS trims beyond its last packet')
+                    if granule < observed_pre_skip:
+                        raise OggError('rendered clip EOS precedes its pre-skip')
+                    observed_eos = granule
+                elif granule != last_audio_end:
+                    raise OggError('rendered clip granule contradicts its packet durations')
+            elif granule != 0:
+                raise OggError('rendered clip header page granule must be zero')
+
+            if flags & EOS:
+                break
+
+        if observed_eos != expected_eos:
+            raise OggError('rendered clip EOS granule does not match its plan')
+        if pos != size or completed_packets < 3:
+            raise OggError('rendered clip is incomplete')
+    finally:
+        handle.close()
+
+
+def clip_opus(read_at, length, windows, destination):
+    """Cut 1..8 sample-accurate Opus listening clips from one Ogg Opus volume.
+
+    The whole source recording is validated first.  All clips are rendered
+    into a private staging directory and individually re-checked; the
+    destination directory appears atomically only after every clip passes.
+    Any failure raises :class:`OggError` and leaves no destination behind.
+    """
+    staging = None
+    writers = []
+    try:
+        windows = _validate_windows(windows)
+        destination, parent = _prepare_destination(destination)
+        reader = _ArchiveReader(read_at)
+
+        # Pass 1: validate every page/header/packet/timestamp and build the index.
+        volume = _scan_opus_volume(reader, length)
+        audible_end = volume.eos_granule - volume.pre_skip
+        if audible_end <= 0:
+            raise OggError('recording has no audible samples')
+
+        # Map every window to a contiguous run of complete source audio
+        # packets and to the exact pre-skip/EOS timestamps the clip carries.
+        plans = []
+        needed = bytearray(volume.audio_count)
+        for start, end in windows:
+            target_start = volume.pre_skip + start
+            target_end = volume.pre_skip + end
+            if end > audible_end:
+                raise OggError('window lies outside the recording audible range')
+
+            # Packet containing the interval's last sample (target_end - 1):
+            # the last packet whose decoded start is strictly below target_end.
+            end_packet = bisect_left(volume.bounds, target_end) - 1
+
+            # Carry at least 3840 decoded samples of pre-roll before the interval;
+            # when the source has less history, begin at its first audio packet.
+            back = target_start - OPUS_PREROLL_SAMPLES
+            if back <= 0:
+                start_packet = 0
+            else:
+                start_packet = bisect_right(volume.bounds, back) - 1
+
+            if (start_packet < 0 or end_packet < start_packet
+                    or end_packet >= volume.audio_count):
+                raise OggError('window cannot be mapped onto the recording packets')
+
+            clip_pre_skip = target_start - volume.bounds[start_packet]
+            clip_eos_granule = target_end - volume.bounds[start_packet]
+            plans.append((start_packet, end_packet, clip_pre_skip, clip_eos_granule))
+            for packet_index in range(start_packet, end_packet + 1):
+                needed[packet_index] = 1
+
+        staging = tempfile.mkdtemp(prefix='.' + os.path.basename(destination) + '.clip-',
+                                   dir=parent)
+        output_paths = []
+        for index, (_start, _end, clip_pre_skip, _eos) in enumerate(plans):
+            path = os.path.join(staging, f'{index + 1}.ogg')
+            writer = _ClipWriter(path, volume.serial, volume.head, clip_pre_skip)
+            writer.write_tags(volume.tags)
+            writers.append(writer)
+            output_paths.append(path)
+
+        # Pass 2: read each union packet exactly once, confirm it against the
+        # pass-1 CRC, and fan the same byte-identical packet into every clip
+        # whose selection includes it (overlapping windows share packets).
+        for packet_index in range(volume.audio_count):
+            if not needed[packet_index]:
+                continue
+            packet = _read_indexed_packet(volume, reader, packet_index)
+            duration = volume.bounds[packet_index + 1] - volume.bounds[packet_index]
+            for clip_index, (start_packet, end_packet, _pp, _eos) in enumerate(plans):
+                if start_packet <= packet_index <= end_packet:
+                    writers[clip_index].add_audio_packet(packet, duration)
+
+        for clip_index, (_s, _e, _pp, clip_eos) in enumerate(plans):
+            writers[clip_index].finish(clip_eos)
+        writers = []
+
+        # Every rendered segment must independently satisfy the Opus contract
+        # and carry exactly the requested audible interval.
+        for path, plan in zip(output_paths, plans):
+            _verify_rendered_clip(path, plan[2], plan[3])
+
+        os.rename(staging, destination)
+        staging = None
+        return [os.path.join(destination, f'{index + 1}.ogg')
+                for index in range(len(plans))]
+    except OggError:
+        for writer in writers:
+            writer.close()
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except Exception as error:
+        for writer in writers:
+            writer.close()
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise OggError('clip_opus failed while assembling clips') from error
