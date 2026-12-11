@@ -1775,3 +1775,1260 @@ def open_inbox(directory):
             pass
         raise
     return inbox
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional Ogg Opus stereo muxing / channel extraction
+#
+# A muxed file is one Ogg logical stream whose OpusHead uses mapping family
+# 255, two uncoupled Opus streams and the mapping table [0, 1].  Each Ogg
+# audio packet contains the first stream's Opus packet in RFC 6716 Appendix B
+# self-delimiting form followed by the second stream's regular packet.
+# ---------------------------------------------------------------------------
+
+MUX_MONO_VOLUME_LIMIT = 32 << 20
+MUX_MONO_PAGE_LIMIT = 4096
+MULTI_VOLUME_LIMIT = 96 << 20
+MULTI_PAGE_LIMIT = 65540
+MUX_PACKET_SAMPLES_MIN = 120
+MUX_PACKET_SAMPLES_MAX = 5760
+MUX_PACKET_COUNT_MAX = 65535
+MULTISTREAM_HEAD_SIZE = 23
+_OGG_PACKET_REASSEMBLY_LIMIT = OPUS_TAGS_LIMIT
+
+
+@dataclass(frozen=True)
+class _OpusFrameInfo:
+    prefix: int          # TOC byte with the two code bits cleared
+    duration: int        # decoded 48 kHz samples for this frame
+    length: int          # compressed frame bytes
+    start: int           # absolute offset in the parsed packet
+    end: int
+
+
+@dataclass(frozen=True)
+class _OpusPacketInfo:
+    prefix: int
+    duration: int
+    frames: tuple
+    consumed: int
+    extra_start: int | None = None
+    extra_length: int | None = None
+
+
+@dataclass(frozen=True)
+class _OggFileEvent:
+    packet: bytes
+    granule: int | None
+    page_granule: int
+    eos_page: bool
+    last_on_page: bool
+
+
+def _path_text(path):
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if isinstance(path, bytes):
+        return path
+    if not isinstance(path, str) or not path:
+        raise OggError('path must be a non-empty local file path')
+    return path
+
+
+def _destination_path(path):
+    path = _path_text(path)
+    try:
+        if os.path.lexists(path):
+            raise OggError('destination already exists and must not be overwritten')
+        parent = os.path.dirname(path) or '.'
+        if not os.path.isdir(parent):
+            raise OggError('destination parent directory does not exist')
+    except OSError as error:
+        raise OggError('cannot inspect destination path') from error
+    return path
+
+
+def _file_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError as error:
+        raise OggError('cannot read input file metadata') from error
+
+
+def _read_opus_length(buffer, pos):
+    """Read the RFC 6716 3.2.1 one/two-byte frame length."""
+    if pos >= len(buffer):
+        raise OggError('truncated Opus frame length')
+    first = buffer[pos]
+    pos += 1
+    if first < 252:
+        return first, pos
+    if pos >= len(buffer):
+        raise OggError('truncated two-byte Opus frame length')
+    second = buffer[pos]
+    pos += 1
+    length = second * 4 + first
+    if length > 1275:
+        raise OggError('Opus frame length exceeds 1275 bytes')
+    return length, pos
+
+
+def _encoded_length_size(length):
+    return 1 if length < 252 else 2
+
+
+def _encode_opus_length(length):
+    if length < 252:
+        return bytes((length,))
+    first = 252 + (length & 0x03)
+    second = (length - first) >> 2
+    return bytes((first, second))
+
+
+def _parse_opus_padding(buffer, pos):
+    """Parse the chained Opus padding-length encoding in code-3 packets."""
+    padded_bytes = 0
+    header_bytes = 0
+    while True:
+        if pos >= len(buffer):
+            raise OggError('truncated Opus padding length')
+        value = buffer[pos]
+        pos += 1
+        header_bytes += 1
+        if value == 255:
+            padded_bytes += 254
+            continue
+        padded_bytes += value
+        break
+    return padded_bytes, header_bytes, pos
+
+
+def _parse_normal_opus(packet):
+    """Validate a regular (non-self-delimiting) RFC 6716 Opus packet."""
+    if not isinstance(packet, (bytes, bytearray, memoryview)) or len(packet) < 1:
+        raise OggError('empty Opus audio packet')
+    packet = bytes(packet)
+    size = len(packet)
+    toc = packet[0]
+    config = toc >> 3
+    prefix = toc & 0xFC
+    frame_samples = _OPUS_FRAME_SAMPLES[config]
+    code = toc & 0x03
+    frames = []
+
+    def add_frame(start, end):
+        if start < 0 or end < start or end > size:
+            raise OggError('Opus frame extends outside its packet')
+        length = end - start
+        if length > 1275:
+            raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+        frames.append(_OpusFrameInfo(prefix, frame_samples, length, start, end))
+
+    if code == 0:
+        if size - 1 > 1275:
+            raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+        add_frame(1, size)
+
+    elif code == 1:
+        payload_size = size - 1
+        if payload_size & 1:
+            raise OggError('code-1 Opus packet has an odd payload length')
+        frame_length = payload_size // 2
+        if frame_length > 1275:
+            raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+        add_frame(1, 1 + frame_length)
+        add_frame(1 + frame_length, size)
+
+    elif code == 2:
+        first_length, pos = _read_opus_length(packet, 1)
+        if first_length > size - pos:
+            raise OggError('code-2 Opus first frame length is too large')
+        first_end = pos + first_length
+        add_frame(pos, first_end)
+        second_length = size - first_end
+        if second_length > 1275:
+            raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+        add_frame(first_end, size)
+
+    else:
+        if size < 2:
+            raise OggError('truncated code-3 Opus packet')
+        count_byte = packet[1]
+        frame_count = count_byte & 0x3F
+        padding_flag = bool(count_byte & 0x40)
+        vbr = bool(count_byte & 0x80)
+        if frame_count == 0:
+            raise OggError('code-3 Opus packet declares zero frames')
+        if frame_samples * frame_count > MUX_PACKET_SAMPLES_MAX:
+            raise OggError('Opus packet duration exceeds 120 ms')
+
+        pos = 2
+        padding_bytes = 0
+        padding_header = 0
+        if padding_flag:
+            padding_bytes, padding_header, pos = _parse_opus_padding(packet, pos)
+            if padding_header + padding_bytes > size - 2:
+                raise OggError('Opus padding exceeds its packet')
+        frame_data_end = size - padding_bytes
+        if frame_data_end < pos:
+            raise OggError('truncated code-3 Opus frame data')
+
+        if not vbr:
+            remaining = frame_data_end - pos
+            if remaining < 0 or remaining % frame_count:
+                raise OggError('CBR code-3 Opus frame lengths do not divide the payload')
+            frame_length = remaining // frame_count
+            if frame_length > 1275:
+                raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+            for index in range(frame_count):
+                start = pos + index * frame_length
+                end = start + frame_length
+                if end > frame_data_end:
+                    raise OggError('truncated CBR code-3 Opus frame')
+                add_frame(start, end)
+            if pos + frame_count * frame_length != frame_data_end:
+                raise OggError('CBR code-3 Opus packet has trailing frame bytes')
+        else:
+            signaled_lengths = []
+            for _ in range(frame_count - 1):
+                length, pos = _read_opus_length(packet, pos)
+                if pos > frame_data_end:
+                    raise OggError('code-3 VBR length field runs into Opus padding')
+                signaled_lengths.append(length)
+            cursor = pos
+            for length in signaled_lengths:
+                end = cursor + length
+                if end > frame_data_end:
+                    raise OggError('code-3 VBR frame exceeds its packet payload')
+                add_frame(cursor, end)
+                cursor = end
+            last_length = frame_data_end - cursor
+            if last_length < 0 or last_length > 1275:
+                raise OggError('Opus last frame has an invalid implicit length')
+            add_frame(cursor, frame_data_end)
+
+    duration = sum(frame.duration for frame in frames)
+    if duration > MUX_PACKET_SAMPLES_MAX:
+        raise OggError('Opus packet duration exceeds 120 ms')
+    return _OpusPacketInfo(prefix, duration, tuple(frames), size)
+
+
+def _parse_self_delimited_opus_prefix(packet):
+    """Parse the Appendix B framing used for all but the last packed stream."""
+    if not isinstance(packet, (bytes, bytearray, memoryview)) or len(packet) < 1:
+        raise OggError('empty packed Opus subpacket')
+    packet = bytes(packet)
+    size = len(packet)
+    toc = packet[0]
+    prefix = toc & 0xFC
+    frame_samples = _OPUS_FRAME_SAMPLES[toc >> 3]
+    code = toc & 0x03
+    frames = []
+    extra_start = None
+    extra_length = None
+
+    def add_frame(start, end):
+        if start < 0 or end < start or end > size:
+            raise OggError('self-delimited Opus frame extends outside its packet')
+        length = end - start
+        if length > 1275:
+            raise OggError('Opus frame exceeds the 1275-byte repacketization limit')
+        frames.append(_OpusFrameInfo(prefix, frame_samples, length, start, end))
+
+    def take_extra_length(pos):
+        nonlocal extra_start, extra_length
+        length, new_pos = _read_opus_length(packet, pos)
+        extra_start = pos
+        extra_length = new_pos - pos
+        return length, new_pos
+
+    if code == 0:
+        frame_length, pos = take_extra_length(1)
+        end = pos + frame_length
+        if end > size:
+            raise OggError('truncated self-delimited code-0 Opus frame')
+        add_frame(pos, end)
+        consumed = end
+
+    elif code == 1:
+        frame_length, pos = take_extra_length(1)
+        end = pos + 2 * frame_length
+        if end > size:
+            raise OggError('truncated self-delimited code-1 Opus frames')
+        add_frame(pos, pos + frame_length)
+        add_frame(pos + frame_length, end)
+        consumed = end
+
+    elif code == 2:
+        first_length, regular_pos = _read_opus_length(packet, 1)
+        second_length, pos = take_extra_length(regular_pos)
+        frame_end = pos + first_length + second_length
+        if frame_end > size:
+            raise OggError('truncated self-delimited code-2 Opus frames')
+        first_end = pos + first_length
+        add_frame(pos, first_end)
+        add_frame(first_end, frame_end)
+        consumed = frame_end
+
+    else:
+        if size < 2:
+            raise OggError('truncated self-delimited code-3 Opus packet')
+        count_byte = packet[1]
+        frame_count = count_byte & 0x3F
+        padding_flag = bool(count_byte & 0x40)
+        vbr = bool(count_byte & 0x80)
+        if frame_count == 0:
+            raise OggError('self-delimited code-3 packet declares zero frames')
+        if frame_samples * frame_count > MUX_PACKET_SAMPLES_MAX:
+            raise OggError('Opus packet duration exceeds 120 ms')
+
+        pos = 2
+        padding_bytes = 0
+        if padding_flag:
+            padding_bytes, _header, pos = _parse_opus_padding(packet, pos)
+
+        frame_lengths = []
+        if vbr:
+            for _ in range(frame_count - 1):
+                length, pos = _read_opus_length(packet, pos)
+                frame_lengths.append(length)
+            last_length, pos = take_extra_length(pos)
+            frame_lengths.append(last_length)
+        else:
+            frame_length, pos = take_extra_length(pos)
+            frame_lengths = [frame_length] * frame_count
+
+        frame_start = pos
+        total_frame_bytes = sum(frame_lengths)
+        consumed = frame_start + total_frame_bytes + padding_bytes
+        if consumed > size:
+            raise OggError('self-delimited Opus packet is truncated')
+        cursor = frame_start
+        for length in frame_lengths:
+            end = cursor + length
+            add_frame(cursor, end)
+            cursor = end
+
+    duration = sum(frame.duration for frame in frames)
+    if duration > MUX_PACKET_SAMPLES_MAX:
+        raise OggError('Opus packet duration exceeds 120 ms')
+    if extra_start is None or extra_length is None:
+        raise OggError('self-delimited Opus packet lacks its length field')
+    return _OpusPacketInfo(prefix, duration, tuple(frames), consumed,
+                           extra_start, extra_length)
+
+
+def _parse_multistream_audio(packet):
+    """Split and validate the two Opus subpackets in one family-255 Ogg packet."""
+    if len(packet) < 2:
+        raise OggError('empty multistream Opus audio packet')
+    first = _parse_self_delimited_opus_prefix(packet)
+    if first.consumed <= 0 or first.consumed >= len(packet):
+        raise OggError('invalid multistream Opus packet packing boundary')
+    first_normal_length = first.consumed - (first.extra_length or 0)
+    if first_normal_length > OPUS_AUDIO_PACKET_LIMIT:
+        raise OggError('a packed Opus subpacket exceeds 4096 bytes')
+
+    second_bytes = packet[first.consumed:]
+    second = _parse_normal_opus(second_bytes)
+    if len(second_bytes) > OPUS_AUDIO_PACKET_LIMIT:
+        raise OggError('a packed Opus subpacket exceeds 4096 bytes')
+    if first.duration != second.duration:
+        raise OggError('multistream Opus substreams have different packet durations')
+    return first, second, first.consumed
+
+
+def _unwrap_self_delimited(prefix_bytes, info):
+    """Remove Appendix B's extra length field, yielding a regular Opus packet."""
+    if info.extra_start is None or info.extra_length is None:
+        raise OggError('not a self-delimited Opus subpacket')
+    start = info.extra_start
+    end = start + info.extra_length
+    if end > len(prefix_bytes):
+        raise OggError('invalid self-delimited length field location')
+    return prefix_bytes[:start] + prefix_bytes[end:]
+
+
+def _iter_ogg_file_packets(path, max_size, max_pages):
+    """Stream CRC-checked Ogg packets from a local file with strict limits."""
+    path = _path_text(path)
+    if _file_size(path) > max_size:
+        raise OggError('Ogg recording exceeds its supported byte limit')
+
+    handle = open(path, 'rb')
+    serial = None
+    sequence_next = 0
+    page_count = 0
+    pending = bytearray()
+    eos_seen = False
+    try:
+        while True:
+            raw_header = handle.read(HEADER.size)
+            if not raw_header:
+                break
+            if len(raw_header) != HEADER.size:
+                raise OggError('truncated Ogg page header')
+
+            (magic, version, flags, granule, page_serial, sequence,
+             expected_crc, segment_count) = HEADER.unpack(raw_header)
+            if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+                raise OggError('invalid Ogg page header')
+
+            page_count += 1
+            if page_count > max_pages:
+                raise OggError('Ogg recording exceeds its page limit')
+
+            lacing = handle.read(segment_count)
+            if len(lacing) != segment_count:
+                raise OggError('truncated Ogg lacing table')
+            payload_length = sum(lacing)
+            payload = handle.read(payload_length)
+            if len(payload) != payload_length:
+                raise OggError('truncated Ogg page payload')
+
+            actual_crc = checksum(raw_header[:22] + b'\0\0\0\0' +
+                                  raw_header[26:] + lacing + payload)
+            if actual_crc != expected_crc:
+                raise OggError('Ogg page checksum mismatch')
+
+            if page_count == 1:
+                if not (flags & BOS):
+                    raise OggError('the first Ogg page must carry BOS')
+                serial = page_serial
+            elif (flags & BOS) or page_serial != serial:
+                raise OggError('the recording must be one Ogg logical stream')
+
+            if sequence != sequence_next:
+                raise OggError('Ogg page sequence number mismatch')
+            sequence_next = (sequence_next + 1) & 0xFFFFFFFF
+
+            if bool(flags & CONTINUED) != bool(pending):
+                raise OggError('Ogg continuation flag does not match the open packet')
+
+            completed = []
+            payload_cursor = 0
+            for segment_length in lacing:
+                if payload_cursor + segment_length > payload_length:
+                    raise OggError('Ogg lacing segment exceeds its page payload')
+                chunk = payload[payload_cursor:payload_cursor + segment_length]
+                payload_cursor += segment_length
+                pending.extend(chunk)
+                if len(pending) > _OGG_PACKET_REASSEMBLY_LIMIT:
+                    raise OggError('an Ogg packet exceeds the supported header/packet size')
+                if segment_length < 255:
+                    completed.append(bytes(pending))
+                    pending.clear()
+
+            if payload_cursor != payload_length:
+                raise OggError('Ogg payload does not match its lacing table')
+            if flags & EOS and pending:
+                raise OggError('EOS page ends with a partial Ogg packet')
+
+            for index, packet in enumerate(completed):
+                last_on_page = index == len(completed) - 1
+                assigned_granule = (granule
+                                    if last_on_page and granule >= 0 else None)
+                yield _OggFileEvent(packet, assigned_granule, granule,
+                                    bool(flags & EOS), last_on_page)
+
+            if flags & EOS:
+                eos_seen = True
+                break
+
+        if not eos_seen:
+            raise OggError('Ogg recording has no end-of-stream page')
+        trailing = handle.read(1)
+        if trailing:
+            raise OggError('bytes remain after the Ogg EOS page')
+    finally:
+        handle.close()
+
+
+class _MonoTrack:
+    __slots__ = ('path', 'head', 'tags', 'pre_skip', 'gain', 'input_rate',
+                 'eos_granule', 'total', 'page_count', 'prefix', 'lengths',
+                 'ends', 'frame_count')
+
+    def __init__(self, path):
+        self.path = path
+        self.head = None
+        self.tags = None
+        self.pre_skip = None
+        self.gain = None
+        self.input_rate = None
+        self.eos_granule = None
+        self.total = 0
+        self.page_count = 0
+        self.prefix = array('B')
+        self.lengths = array('H')
+        self.ends = array('Q')
+        self.frame_count = 0
+
+
+def _load_mono_track(path):
+    """Validate one family-0 mono Ogg Opus source and retain compact frame data."""
+    track = _MonoTrack(path)
+    stage = 0  # 0=OpusHead, 1=OpusTags, 2=audio
+    cumulative = 0
+    last_packet_duration = 0
+    audio_packets = 0
+
+    for event in _iter_ogg_file_packets(path, MUX_MONO_VOLUME_LIMIT,
+                                         MUX_MONO_PAGE_LIMIT):
+        packet = event.packet
+
+        if stage == 0:
+            if (len(packet) != 19 or packet[:8] != OPUS_HEAD_MAGIC or
+                    packet[8] != 1 or packet[9] != 1 or packet[18] != 0):
+                raise OggError('expected a family-0 mono OpusHead packet')
+            track.pre_skip = struct.unpack_from('<H', packet, 10)[0]
+            track.input_rate = struct.unpack_from('<I', packet, 12)[0]
+            track.gain = struct.unpack_from('<h', packet, 16)[0]
+            if event.page_granule != 0 or not event.last_on_page:
+                raise OggError('OpusHead page must carry granule zero and only its packet')
+            track.head = packet
+            stage = 1
+            continue
+
+        if stage == 1:
+            _parse_opus_tags(packet)
+            if event.page_granule != 0 or not event.last_on_page:
+                raise OggError('OpusTags completion page must carry granule zero')
+            track.tags = packet
+            stage = 2
+            continue
+
+        if len(packet) > OPUS_AUDIO_PACKET_LIMIT:
+            raise OggError('a mono Opus audio packet exceeds 4096 bytes')
+        parsed = _parse_normal_opus(packet)
+        if any(frame.prefix & 0x04 for frame in parsed.frames):
+            raise OggError('a mono family-0 source contains a stereo TOC frame')
+
+        for frame in parsed.frames:
+            track.prefix.append(frame.prefix)
+            track.lengths.append(frame.length)
+            cumulative += frame.duration
+            track.ends.append(cumulative)
+        track.frame_count = len(track.ends)
+        audio_packets += 1
+        last_packet_duration = parsed.duration
+
+        if event.last_on_page:
+            granule = event.page_granule
+            if event.eos_page:
+                if granule < 0:
+                    raise OggError('invalid EOS granule position')
+                trim = cumulative - granule
+                if trim < 0 or trim > last_packet_duration:
+                    raise OggError('EOS tail trim is outside the final Opus packet')
+                if granule < track.pre_skip:
+                    raise OggError('EOS granule precedes the Opus pre-skip')
+                track.eos_granule = granule
+            elif granule != cumulative:
+                raise OggError('Ogg granule position contradicts Opus packet durations')
+
+    if stage != 2 or audio_packets == 0 or track.eos_granule is None:
+        raise OggError('mono Opus source is missing audio or an EOS timestamp')
+    track.total = cumulative
+    track.frame_count = len(track.ends)
+    return track
+
+
+class _MultiTrack:
+    __slots__ = ('path', 'head', 'tags', 'pre_skip', 'gain', 'input_rate',
+                 'eos_granule', 'total', 'packet_count', 'mapping')
+
+    def __init__(self, path):
+        self.path = path
+        self.head = None
+        self.tags = None
+        self.pre_skip = None
+        self.gain = None
+        self.input_rate = None
+        self.eos_granule = None
+        self.total = 0
+        self.packet_count = 0
+        self.mapping = None
+
+
+def _load_multistream_track(path):
+    """Validate a family-255 two-uncoupled-stream file, including the unused channel."""
+    track = _MultiTrack(path)
+    stage = 0
+    cumulative = 0
+    last_packet_duration = 0
+
+    for event in _iter_ogg_file_packets(path, MULTI_VOLUME_LIMIT,
+                                         MULTI_PAGE_LIMIT):
+        packet = event.packet
+
+        if stage == 0:
+            if (len(packet) != MULTISTREAM_HEAD_SIZE or
+                    packet[:8] != OPUS_HEAD_MAGIC or packet[8] != 1 or
+                    packet[9] != 2 or packet[18] != 255):
+                raise OggError('expected a two-channel family-255 OpusHead')
+            stream_count = packet[19]
+            coupled_count = packet[20]
+            mapping = list(packet[21:23])
+            if (stream_count != 2 or coupled_count != 0 or
+                    sorted(mapping) != [0, 1]):
+                raise OggError('family-255 source must have two uncoupled mapped streams')
+            track.pre_skip = struct.unpack_from('<H', packet, 10)[0]
+            track.input_rate = struct.unpack_from('<I', packet, 12)[0]
+            track.gain = struct.unpack_from('<h', packet, 16)[0]
+            if event.page_granule != 0 or not event.last_on_page:
+                raise OggError('OpusHead page must carry granule zero and only its packet')
+            track.head = packet
+            track.mapping = mapping
+            stage = 1
+            continue
+
+        if stage == 1:
+            _parse_opus_tags(packet)
+            if event.page_granule != 0 or not event.last_on_page:
+                raise OggError('OpusTags completion page must carry granule zero')
+            track.tags = packet
+            stage = 2
+            continue
+
+        _first, second, _boundary = _parse_multistream_audio(packet)
+        duration = _first.duration
+        cumulative += duration
+        track.packet_count += 1
+        last_packet_duration = duration
+
+        if event.last_on_page:
+            granule = event.page_granule
+            if event.eos_page:
+                if granule < 0:
+                    raise OggError('invalid multistream EOS granule')
+                trim = cumulative - granule
+                if trim < 0 or trim > last_packet_duration:
+                    raise OggError('multistream EOS tail trim is outside the final packet')
+                if granule < track.pre_skip:
+                    raise OggError('EOS granule precedes the Opus pre-skip')
+                track.eos_granule = granule
+            elif granule != cumulative:
+                raise OggError('multistream Ogg granule contradicts packet durations')
+
+    if stage != 2 or track.packet_count == 0 or track.eos_granule is None:
+        raise OggError('multistream Opus source is missing audio or an EOS timestamp')
+    track.total = cumulative
+    return track
+
+
+def _normal_opus_packet_size(lengths, start, count):
+    """Minimum regular Opus packet size for a contiguous same-TOC frame run."""
+    if count <= 0:
+        raise OggError('an output Opus group must contain frames')
+    if count == 1:
+        return 1 + lengths[start]
+    if count == 2:
+        first_length = lengths[start]
+        second_length = lengths[start + 1]
+        if first_length == second_length:
+            return 1 + 2 * first_length  # code 1
+        return (1 + _encoded_length_size(first_length)
+                + first_length + second_length)  # code 2
+    first_length = lengths[start]
+    if all(lengths[start + index] == first_length for index in range(count)):
+        return 2 + count * first_length  # CBR code 3
+    length_header = 2  # TOC + frame-count byte
+    length_header += sum(_encoded_length_size(lengths[start + index])
+                         for index in range(count - 1))
+    payload_size = sum(lengths[start:start + count])
+    return length_header + payload_size
+
+
+def _max_side_run(track, start, packet_samples, current_time):
+    """Largest frame count from ``start`` that one output subpacket may hold."""
+    if start >= track.frame_count:
+        return start
+    prefix = track.prefix[start]
+    config_end = start + 1
+    while (config_end < track.frame_count and
+           track.prefix[config_end] == prefix):
+        config_end += 1
+
+    duration_end = bisect_right(track.ends, current_time + packet_samples)
+    upper = min(config_end, duration_end, track.frame_count)
+
+    # At most 48 frames can fit in 120 ms at the minimum 2.5 ms frame size;
+    # testing from the largest endpoint is therefore bounded and also picks
+    # the farthest size-legal prefix.
+    for end_count in range(upper, start, -1):
+        size = _normal_opus_packet_size(track.lengths, start, end_count - start)
+        if size <= OPUS_AUDIO_PACKET_LIMIT:
+            return end_count
+    return start
+
+
+def _greedy_prefix_plan(left, right, target_left, target_right,
+                        packet_samples, max_groups):
+    """Greedy minimum-group partition ending at one aligned boundary."""
+    plan_left = array('B')
+    plan_right = array('B')
+    left_index = 0
+    right_index = 0
+
+    while left_index != target_left or right_index != target_right:
+        if (left_index >= left.frame_count or right_index >= right.frame_count or
+                target_left > left.frame_count or target_right > right.frame_count):
+            return None
+        current_time = left.ends[left_index - 1] if left_index else 0
+
+        max_left = min(_max_side_run(left, left_index, packet_samples, current_time),
+                       target_left)
+        max_right = min(_max_side_run(right, right_index, packet_samples, current_time),
+                       target_right)
+        if max_left == left_index or max_right == right_index:
+            return None
+
+        best = None
+        for candidate_left in range(left_index + 1, max_left + 1):
+            endpoint_time = left.ends[candidate_left - 1]
+            match = bisect_left(right.ends, endpoint_time,
+                                lo=right_index, hi=max_right)
+            if match < max_right and right.ends[match] == endpoint_time:
+                best = (candidate_left, match + 1, endpoint_time)
+        if best is None:
+            return None
+
+        next_left, next_right, _endpoint = best
+        plan_left.append(next_left - left_index)
+        plan_right.append(next_right - right_index)
+        left_index = next_left
+        right_index = next_right
+        if len(plan_left) > max_groups:
+            return None
+
+    return plan_left, plan_right
+
+
+def _valid_final_suffix(track, start):
+    """Check the final group's homogeneous TOC and repacked-size constraints."""
+    if start >= track.frame_count:
+        return False
+    prefix = track.prefix[start]
+    for index in range(start + 1, track.frame_count):
+        if track.prefix[index] != prefix:
+            return False
+    size = _normal_opus_packet_size(track.lengths, start,
+                                    track.frame_count - start)
+    return size <= OPUS_AUDIO_PACKET_LIMIT
+
+
+def _plan_mux_groups(left, right, packet_samples, packet_limit):
+    """Find any aligned frame grouping satisfying all mux limits and EOS trim.
+
+    The last output packet must be long enough to contain the common EOS tail
+    trim.  Its start therefore lies in ``[D-packet_samples, eos_granule]``.
+    There are at most 48 frame endpoints in that window because every Opus
+    frame is at least 120 samples.  For each legal aligned suffix, a bounded
+    greedy prefix partition supplies the preceding groups.
+    """
+    total = left.total
+    tail_trim = total - left.eos_granule
+    if tail_trim < 0 or tail_trim > packet_samples:
+        raise OggError('the common EOS trim cannot fit within packet_samples')
+
+    window_low = max(0, total - packet_samples)
+    window_high = left.eos_granule
+    if window_low > window_high:
+        raise OggError('no final mux group can satisfy the EOS tail and packet limit')
+
+    candidates = []
+    if window_low <= 0 <= window_high and _valid_final_suffix(left, 0) and \
+            _valid_final_suffix(right, 0):
+        candidates.append((0, 0, 0))
+
+    first_endpoint = bisect_left(left.ends, window_low)
+    last_endpoint = bisect_right(left.ends, window_high) - 1
+    for endpoint_index in range(first_endpoint, last_endpoint + 1):
+        endpoint_time = left.ends[endpoint_index]
+        left_start = endpoint_index + 1
+        if left_start >= left.frame_count:
+            continue
+        right_match = bisect_left(right.ends, endpoint_time)
+        if right_match >= right.frame_count or right.ends[right_match] != endpoint_time:
+            continue
+        right_start = right_match + 1
+        if right_start >= right.frame_count:
+            continue
+        if not (_valid_final_suffix(left, left_start) and
+                _valid_final_suffix(right, right_start)):
+            continue
+        candidates.append((left_start, right_start, endpoint_time))
+
+    for target_left, target_right, _time in candidates:
+        prefix = _greedy_prefix_plan(left, right, target_left, target_right,
+                                    packet_samples, packet_limit - 1)
+        if prefix is None:
+            continue
+        plan_left, plan_right = prefix
+        plan_left.append(left.frame_count - target_left)
+        plan_right.append(right.frame_count - target_right)
+        if len(plan_left) <= packet_limit:
+            return plan_left, plan_right
+
+    raise OggError('no legal aligned mux grouping satisfies packet_limit')
+
+
+def _encode_opus_padding(length):
+    """Encode the chained Opus padding-length indicator for ``length`` bytes."""
+    if length <= 254:
+        return bytes((length,))
+    escapes = length // 254
+    remainder = length % 254
+    if remainder == 0:
+        escapes -= 1
+        remainder = 254
+    return b'\xff' * escapes + bytes((remainder,))
+
+
+def _build_opus_packet(prefix, payloads, *, self_delimited, padding=b''):
+    """Repack contiguous, same-TOC raw frames into a valid Opus packet."""
+    count = len(payloads)
+    lengths = [len(payload) for payload in payloads]
+    if count == 0:
+        raise OggError('cannot build an empty Opus subpacket')
+
+    if count == 1:
+        packet = bytearray((prefix | 0x00,))
+        if self_delimited:
+            packet += _encode_opus_length(lengths[0])
+        packet += payloads[0]
+        return bytes(packet)
+
+    if count == 2 and lengths[0] == lengths[1]:
+        packet = bytearray((prefix | 0x01,))
+        if self_delimited:
+            packet += _encode_opus_length(lengths[0])
+        packet += payloads[0] + payloads[1]
+        return bytes(packet)
+
+    if count == 2:
+        packet = bytearray((prefix | 0x02,))
+        packet += _encode_opus_length(lengths[0])
+        if self_delimited:
+            # Appendix B adds the second frame's length before frame one.
+            packet += _encode_opus_length(lengths[1])
+        packet += payloads[0] + payloads[1]
+        return bytes(packet)
+
+    padding_flag = 0x40 if padding else 0
+    padding_indicator = _encode_opus_padding(len(padding)) if padding else b''
+    if all(length == lengths[0] for length in lengths):
+        # CBR code 3: M is in bits 0..5; bit 6 is the padding flag.  The
+        # padding-length indicator is in the header; the padding bytes follow
+        # all frame data at the end of the packet.
+        packet = bytearray((prefix | 0x03, padding_flag | (count & 0x3F)))
+        packet += padding_indicator
+        if self_delimited:
+            packet += _encode_opus_length(lengths[0])
+        packet += b''.join(payloads)
+        packet += padding
+        return bytes(packet)
+
+    # VBR code 3: signal lengths for the first M-1 frames, then the last
+    # frame is implicit in a regular packet or explicitly added by Appendix B.
+    packet = bytearray((prefix | 0x03,
+                        0x80 | padding_flag | (count & 0x3F)))
+    packet += padding_indicator
+    for length in lengths[:-1]:
+        packet += _encode_opus_length(length)
+    if self_delimited:
+        packet += _encode_opus_length(lengths[-1])
+    packet += b''.join(payloads)
+    packet += padding
+    return bytes(packet)
+
+
+def _mux_opus_head(left_head):
+    if len(left_head) != 19 or left_head[:8] != OPUS_HEAD_MAGIC:
+        raise OggError('invalid left OpusHead while building multistream header')
+    head = bytearray(left_head)
+    head[9] = 2          # two physical output channels
+    head[18] = 255       # undefined/no fixed channel meaning mapping family
+    head += bytes((2, 0, 0, 1))  # N=2 streams, M=0 coupled, mapping [0,1]
+    return bytes(head)
+
+
+def _mono_opus_head(track):
+    return struct.pack('<8sBBHIHB', OPUS_HEAD_MAGIC, 1, 1,
+                       track.pre_skip, track.input_rate, track.gain, 0)
+
+
+class _OggFileWriter:
+    """Streaming Ogg page writer with one complete packet per audio page."""
+
+    def __init__(self, destination, head, serial=0x4D555831):
+        self.destination = destination
+        self._fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            self.handle = os.fdopen(self._fd, 'wb')
+        except BaseException:
+            os.close(self._fd)
+            raise
+        self.serial = serial & UINT32_MAX
+        self.sequence = 0
+        self.closed = False
+        self._write_page(BOS, 0, _lacing_segments(len(head)), head)
+
+    def _write_page(self, flags, granule, lacing, payload):
+        page = bytearray(HEADER.pack(b'OggS', 0, flags, granule, self.serial,
+                                     self.sequence, 0, len(lacing)))
+        page.extend(lacing)
+        page.extend(payload)
+        struct.pack_into('<I', page, 22, checksum(page))
+        self.handle.write(page)
+        self.sequence = (self.sequence + 1) & 0xFFFFFFFF
+
+    def write_tags(self, tags):
+        segments = _lacing_segments(len(tags))
+        cursor = 0
+        first_page = True
+        while segments:
+            chunk = segments[:255]
+            segments = segments[255:]
+            chunk_length = sum(chunk)
+            payload = tags[cursor:cursor + chunk_length]
+            cursor += chunk_length
+            continues = bool(segments)
+            if first_page:
+                flags = 0
+                first_page = False
+            else:
+                flags = CONTINUED
+            self._write_page(flags, -1 if continues else 0, chunk, payload)
+
+    def write_audio_packet(self, packet, granule, eos):
+        lacing = _lacing_segments(len(packet))
+        if len(lacing) > 255:
+            raise OggError('output audio packet cannot fit in one Ogg page lacing table')
+        self._write_page(EOS if eos else 0, granule, lacing, packet)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.handle.close()
+
+
+class _MonoFrameCursor:
+    """Sequential RFC-frame cursor over one validated mono Ogg Opus file."""
+
+    def __init__(self, path):
+        self._events = _iter_ogg_file_packets(path, MUX_MONO_VOLUME_LIMIT,
+                                               MUX_MONO_PAGE_LIMIT)
+        try:
+            next(self._events)  # OpusHead
+            next(self._events)  # OpusTags
+        except StopIteration as error:
+            raise OggError('mono source is missing an Opus header packet') from error
+        self._packet = b''
+        self._frames = ()
+        self._index = 0
+
+    def next_frame(self):
+        while self._index >= len(self._frames):
+            try:
+                event = next(self._events)
+            except StopIteration as error:
+                raise OggError('mux grouping requested more frames than the source has') from error
+            parsed = _parse_normal_opus(event.packet)
+            if any(frame.prefix & 0x04 for frame in parsed.frames):
+                raise OggError('a mono family-0 source contains a stereo TOC frame')
+            self._packet = event.packet
+            self._frames = parsed.frames
+            self._index = 0
+        frame = self._frames[self._index]
+        self._index += 1
+        return self._packet[frame.start:frame.end], frame.prefix, frame.duration
+
+    def close(self):
+        self._events.close()
+
+
+def _remove_failed_destination(destination):
+    if destination is None:
+        return
+    try:
+        if os.path.lexists(destination):
+            os.unlink(destination)
+    except OSError:
+        pass
+
+
+def _close_quietly(resource):
+    if resource is None:
+        return
+    try:
+        resource.close()
+    except Exception:
+        pass
+
+
+def _verify_mono_output(path, track):
+    """Streaming timing/container gate for a newly extracted family-0 file."""
+    expected_head = _mono_opus_head(track)
+    stage = 0
+    cumulative = 0
+    packet_count = 0
+    last_duration = 0
+    eos_granule = None
+
+    # The output page layout is chosen by this writer and is not subject to
+    # the 4096-page quota that applies to the original mono mux inputs.
+    for event in _iter_ogg_file_packets(path, (1 << 63) - 1, 1 << 30):
+        packet = event.packet
+        if stage == 0:
+            if packet != expected_head or event.page_granule != 0 or not event.last_on_page:
+                raise OggError('extracted output OpusHead does not match the source timing')
+            stage = 1
+            continue
+        if stage == 1:
+            if packet != track.tags or event.page_granule != 0 or not event.last_on_page:
+                raise OggError('extracted output OpusTags were not preserved')
+            _parse_opus_tags(packet)
+            stage = 2
+            continue
+
+        if len(packet) > OPUS_AUDIO_PACKET_LIMIT:
+            raise OggError('extracted Opus packet exceeds 4096 bytes')
+        info = _parse_normal_opus(packet)
+        if any(frame.prefix & 0x04 for frame in info.frames):
+            raise OggError('extracted mono output contains a stereo TOC frame')
+        cumulative += info.duration
+        packet_count += 1
+        last_duration = info.duration
+
+        if event.last_on_page:
+            granule = event.page_granule
+            if event.eos_page:
+                if granule < 0:
+                    raise OggError('invalid extracted EOS granule')
+                trim = cumulative - granule
+                if trim < 0 or trim > last_duration:
+                    raise OggError('extracted EOS tail trim is outside the final packet')
+                if granule < track.pre_skip:
+                    raise OggError('extracted EOS granule precedes pre-skip')
+                eos_granule = granule
+            elif granule != cumulative:
+                raise OggError('extracted output granule contradicts packet durations')
+
+    if (stage != 2 or packet_count != track.packet_count or
+            cumulative != track.total or eos_granule != track.eos_granule):
+        raise OggError('extracted mono output failed its timing/count gate')
+
+
+def _validate_mux_arguments(packet_samples, packet_limit):
+    if (isinstance(packet_samples, bool) or not isinstance(packet_samples, int) or
+            not (MUX_PACKET_SAMPLES_MIN <= packet_samples <= MUX_PACKET_SAMPLES_MAX)):
+        raise OggError('packet_samples must be an integer from 120 to 5760')
+    if (isinstance(packet_limit, bool) or not isinstance(packet_limit, int) or
+            not (1 <= packet_limit <= MUX_PACKET_COUNT_MAX)):
+        raise OggError('packet_limit must be an integer from 1 to 65535')
+
+
+def mux_opus(left, right, destination, *, packet_samples, packet_limit):
+    """Mux two aligned family-0 mono Opus files into one family-255 stereo file.
+
+    Encoded frames are copied byte-for-byte and may be regrouped across the
+    original Ogg packet boundaries.  The destination is published only after
+    the complete plan, rendering and revalidation succeed.
+    """
+    destination_path = None
+    writer = None
+    left_cursor = None
+    right_cursor = None
+    try:
+        _validate_mux_arguments(packet_samples, packet_limit)
+        destination_path = _destination_path(destination)
+
+        left_track = _load_mono_track(left)
+        right_track = _load_mono_track(right)
+
+        if (left_track.pre_skip != right_track.pre_skip or
+                left_track.gain != right_track.gain or
+                left_track.total != right_track.total or
+                left_track.eos_granule != right_track.eos_granule):
+            raise OggError('the two mono sources do not share pre-skip, gain, '
+                           'decoded total and EOS timestamp')
+
+        plan_left, plan_right = _plan_mux_groups(
+            left_track, right_track, packet_samples, packet_limit)
+        output_head = _mux_opus_head(left_track.head)
+        output_tags = left_track.tags
+        output_eos = left_track.eos_granule
+
+        # Compact planning arrays are no longer needed while streaming frames.
+        del left_track, right_track
+
+        writer = _OggFileWriter(destination_path, output_head)
+        writer.write_tags(output_tags)
+
+        left_cursor = _MonoFrameCursor(left)
+        right_cursor = _MonoFrameCursor(right)
+        sample_position = 0
+        group_count = len(plan_left)
+
+        for group_index, (left_count, right_count) in enumerate(
+                zip(plan_left, plan_right)):
+            left_payloads = []
+            right_payloads = []
+            left_prefix = None
+            right_prefix = None
+            group_duration = 0
+
+            for _ in range(left_count):
+                payload, prefix, duration = left_cursor.next_frame()
+                left_prefix = prefix if left_prefix is None else left_prefix
+                if prefix != left_prefix:
+                    raise OggError('a mux group mixes different TOC configurations')
+                left_payloads.append(payload)
+                group_duration += duration
+
+            right_duration = 0
+            for _ in range(right_count):
+                payload, prefix, duration = right_cursor.next_frame()
+                right_prefix = prefix if right_prefix is None else right_prefix
+                if prefix != right_prefix:
+                    raise OggError('a mux group mixes different TOC configurations')
+                right_payloads.append(payload)
+                right_duration += duration
+
+            if group_duration != right_duration:
+                raise OggError('aligned mux group durations disagree')
+            if group_duration > packet_samples:
+                raise OggError('a mux group exceeds packet_samples')
+
+            # Stream 0 (physical left) is Appendix B self-delimited; stream 1
+            # (physical right) uses regular undelimited Opus framing.
+            left_subpacket = _build_opus_packet(
+                left_prefix, left_payloads, self_delimited=True)
+            right_subpacket = _build_opus_packet(
+                right_prefix, right_payloads, self_delimited=False)
+            multistream_packet = left_subpacket + right_subpacket
+
+            sample_position += group_duration
+            is_final = group_index == group_count - 1
+            granule = output_eos if is_final else sample_position
+            writer.write_audio_packet(multistream_packet, granule, is_final)
+
+        left_cursor.close()
+        right_cursor.close()
+        left_cursor = None
+        right_cursor = None
+        writer.close()
+        writer = None
+
+        verified = _load_multistream_track(destination_path)
+        if (verified.packet_count != group_count or
+                verified.total != sample_position or
+                verified.eos_granule != output_eos or
+                verified.mapping != [0, 1]):
+            raise OggError('rendered mux output failed its timing/container gate')
+        return None
+
+    except OggError:
+        _close_quietly(left_cursor)
+        _close_quietly(right_cursor)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise
+    except OSError as error:
+        _close_quietly(left_cursor)
+        _close_quietly(right_cursor)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise OggError('mux_opus failed while reading or writing a file') from error
+    except Exception as error:
+        _close_quietly(left_cursor)
+        _close_quietly(right_cursor)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise OggError('mux_opus failed while assembling the stereo file') from error
+
+
+def extract_opus(source, channel, destination):
+    """Extract one physical channel from a family-255 two-stream Ogg Opus file.
+
+    Both packed streams and the whole container are validated before the output
+    file is created.  The selected stream is unwrapped from Appendix B framing
+    when necessary and written as a standard family-0 mono Ogg Opus file.
+    """
+    destination_path = None
+    writer = None
+    events = None
+    try:
+        if isinstance(channel, bool) or not isinstance(channel, int) or channel not in (0, 1):
+            raise OggError('channel must be the physical channel number 0 or 1')
+        destination_path = _destination_path(destination)
+
+        track = _load_multistream_track(source)
+        selected_stream = track.mapping[channel]
+        if selected_stream not in (0, 1):
+            raise OggError('the requested physical channel is not an uncoupled stream')
+
+        output_head = _mono_opus_head(track)
+        writer = _OggFileWriter(destination_path, output_head)
+        writer.write_tags(track.tags)
+
+        events = _iter_ogg_file_packets(source, MULTI_VOLUME_LIMIT,
+                                        MULTI_PAGE_LIMIT)
+        try:
+            next(events)  # OpusHead
+            next(events)  # OpusTags
+        except StopIteration as error:
+            raise OggError('multistream source is missing an Opus header packet') from error
+
+        packet_index = 0
+        sample_position = 0
+        for event in events:
+            first_info, second_info, first_end = _parse_multistream_audio(event.packet)
+            if selected_stream == 0:
+                self_delimited_bytes = event.packet[:first_info.consumed]
+                output_packet = _unwrap_self_delimited(
+                    self_delimited_bytes, first_info)
+                output_duration = first_info.duration
+            else:
+                output_packet = event.packet[first_end:]
+                output_duration = second_info.duration
+
+            if len(output_packet) > OPUS_AUDIO_PACKET_LIMIT:
+                raise OggError('extracted Opus packet exceeds 4096 bytes')
+            # The output is a standard mono family-0 stream; its TOC must be mono.
+            if output_packet and (output_packet[0] & 0x04):
+                raise OggError('selected uncoupled stream contains a stereo TOC frame')
+
+            sample_position += output_duration
+            is_final = packet_index == track.packet_count - 1
+            granule = track.eos_granule if is_final else sample_position
+            writer.write_audio_packet(output_packet, granule, is_final)
+            packet_index += 1
+
+        events.close()
+        events = None
+        if packet_index != track.packet_count:
+            raise OggError('extraction did not observe every multistream audio packet')
+        writer.close()
+        writer = None
+
+        _verify_mono_output(destination_path, track)
+        return None
+
+    except OggError:
+        _close_quietly(events)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise
+    except OSError as error:
+        _close_quietly(events)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise OggError('extract_opus failed while reading or writing a file') from error
+    except Exception as error:
+        _close_quietly(events)
+        _close_quietly(writer)
+        _remove_failed_destination(destination_path)
+        raise OggError('extract_opus failed while extracting the channel') from error
