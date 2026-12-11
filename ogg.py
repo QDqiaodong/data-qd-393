@@ -3827,3 +3827,840 @@ def open_edition(directory, *, source=None, editable=None):
         except OSError:
             pass
         raise
+
+
+# ---------------------------------------------------------------------------
+# WebM/Matroska -> single-stream Ogg Opus (ogg.webm_to_ogg)
+#
+# The parser is random-access and streaming.  EBML element headers and the
+# selected track's lacing tables are read as metadata; payload bytes of
+# non-selected tracks are never requested.  Selected Opus packets are copied
+# byte-for-byte into a private staging Ogg file.  The destination path is
+# published with a hard link only after the complete WebM timeline and the
+# rendered Ogg volume have passed their contracts.
+# ---------------------------------------------------------------------------
+
+WEBM_SEGMENT_LIMIT = 96 << 20
+WEBM_TRACK_LIMIT = 4
+WEBM_BLOCK_LIMIT = 32768
+WEBM_PACKET_LIMIT = 4092
+WEBM_PACKETS_PER_BLOCK_LIMIT = 8
+_WEBM_UINT64_MAX = (1 << 64) - 1
+_WEBM_NS_PER_SECOND = 1_000_000_000
+
+_WEBM_EBML_HEADER_ID = b'\x1a\x45\xdf\xa3'
+_WEBM_SEGMENT_ID = b'\x18\x53\x80\x67'
+_WEBM_SEEKHEAD_ID = b'\x11\x4d\x9b\x74'
+_WEBM_SEEKENTRY_ID = b'\x4d\xbb'
+_WEBM_SEEKID_ID = b'\x53\xab'
+_WEBM_SEEKPOSITION_ID = b'\x53\xac'
+_WEBM_INFO_ID = b'\x15\x49\xa9\x66'
+_WEBM_TIMESTAMP_SCALE_ID = b'\x2a\xd7\xb1'
+_WEBM_TRACKS_ID = b'\x16\x54\xae\x6b'
+_WEBM_TRACKENTRY_ID = b'\xae'
+_WEBM_TRACK_NUMBER_ID = b'\xd7'
+_WEBM_TRACK_UID_ID = b'\x73\xc5'
+_WEBM_TRACK_TYPE_ID = b'\x83'
+_WEBM_CODEC_ID_ID = b'\x86'
+_WEBM_CODEC_PRIVATE_ID = b'\x63\xa2'
+_WEBM_CODEC_DELAY_ID = b'\x56\xaa'
+_WEBM_TRACK_TIMESTAMP_SCALE_ID = b'\x23\x31\x4f'
+_WEBM_TRACK_OFFSET_ID = b'\x53\x7f'
+_WEBM_CONTENT_ENCODINGS_ID = b'\x6d\x80'
+_WEBM_CLUSTER_ID = b'\x1f\x43\xb6\x75'
+_WEBM_CLUSTER_TIMESTAMP_ID = b'\xe7'
+_WEBM_SIMPLE_BLOCK_ID = b'\xa3'
+_WEBM_BLOCK_GROUP_ID = b'\xa0'
+_WEBM_BLOCK_ID = b'\xa1'
+_WEBM_DISCARD_PADDING_ID = b'\x75\xa2'
+
+_WEBM_TAGS_VENDOR = b'ogg.webm_to_ogg'
+_WEBM_TAGS_COMMENT = b'ENCODER=' + _WEBM_TAGS_VENDOR
+_WEBM_OPUS_TAGS = (
+    OPUS_TAGS_MAGIC
+    + struct.pack('<I', len(_WEBM_TAGS_VENDOR))
+    + _WEBM_TAGS_VENDOR
+    + struct.pack('<I', 1)
+    + struct.pack('<I', len(_WEBM_TAGS_COMMENT))
+    + _WEBM_TAGS_COMMENT
+)
+_WEBM_OUTPUT_SERIAL = 0x5745424D  # "WEBM"
+
+
+class _WebmRangeReader:
+    """Exact bounded reads over the immutable cold-storage archive."""
+
+    __slots__ = ('read_at', 'length')
+
+    def __init__(self, read_at, length):
+        self.read_at = read_at
+        self.length = length
+
+    def exact(self, offset, size):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise OggError('invalid WebM read offset')
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise OggError('invalid WebM read size')
+        if offset > self.length or offset + size > self.length:
+            raise OggError('WebM read lies outside the archive')
+        if size == 0:
+            return b''
+
+        result = bytearray()
+        position = offset
+        remaining = size
+        while remaining:
+            try:
+                chunk = self.read_at(position, remaining)
+            except OSError as error:
+                raise OggError('WebM archive read failed') from error
+            if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                raise OggError('read_at must return bytes')
+            chunk = bytes(chunk)
+            if not chunk:
+                raise OggError('short read from WebM archive')
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            result.extend(chunk)
+            taken = len(chunk)
+            position += taken
+            remaining -= taken
+        return bytes(result)
+
+
+class _WebmElement:
+    __slots__ = ('eid', 'pos', 'id_width', 'size', 'size_known',
+                 'header_end', 'data_start', 'data_end')
+
+    def __init__(self, eid, pos, id_width, size, size_known,
+                 header_end, data_start, data_end):
+        self.eid = eid
+        self.pos = pos
+        self.id_width = id_width
+        self.size = size
+        self.size_known = size_known
+        self.header_end = header_end
+        self.data_start = data_start
+        self.data_end = data_end
+
+
+class _WebmBlock:
+    __slots__ = ('track_number', 'abs_tick', 'packets', 'durations',
+                 'discard_ns', 'discard_present', 'discard_samples',
+                 'last_duration')
+
+    def __init__(self, track_number, abs_tick, packets, durations,
+                 discard_ns, discard_present, discard_samples):
+        self.track_number = track_number
+        self.abs_tick = abs_tick
+        self.packets = packets
+        self.durations = durations
+        self.discard_ns = discard_ns
+        self.discard_present = discard_present
+        self.discard_samples = discard_samples
+        self.last_duration = durations[-1]
+
+
+def _webm_vint_width(first):
+    if isinstance(first, bool) or not isinstance(first, int) or not (1 <= first <= 255):
+        raise OggError('invalid EBML VINT first octet')
+    width = 9 - first.bit_length()
+    if width > 8:
+        raise OggError('EBML VINT is too long')
+    return width
+
+
+def _decode_webm_vint(raw):
+    width = len(raw)
+    marker_mask = 1 << (8 - width)
+    value = raw[0] & (marker_mask - 1)
+    for octet in raw[1:]:
+        value = (value << 8) | octet
+    return value
+
+
+def _read_webm_vint(reader, pos):
+    first = reader.exact(pos, 1)[0]
+    width = _webm_vint_width(first)
+    raw = bytes((first,))
+    if width > 1:
+        raw += reader.exact(pos + 1, width - 1)
+    return _decode_webm_vint(raw), width, raw
+
+
+def _read_webm_element(reader, pos, parent_end=None):
+    if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
+        raise OggError('invalid WebM element offset')
+    limit = reader.length if parent_end is None else parent_end
+    if pos >= limit:
+        raise OggError('truncated WebM element header')
+
+    eid, id_width, id_raw = _read_webm_vint(reader, pos)
+    eid = id_raw
+    size_pos = pos + id_width
+    if size_pos >= limit:
+        raise OggError('truncated WebM element size')
+    size_value, size_width, _size_raw = _read_webm_vint(reader, size_pos)
+    header_end = size_pos + size_width
+    data_start = header_end
+    unknown_size = size_value == ((1 << (7 * size_width)) - 1)
+
+    if unknown_size:
+        size_known = False
+        data_end = limit
+    else:
+        size_known = True
+        data_end = data_start + size_value
+
+    if header_end > limit or data_start > data_end or data_end > limit:
+        raise OggError('WebM element boundary exceeds its parent')
+    return _WebmElement(eid, pos, id_width, size_value, size_known,
+                        header_end, data_start, data_end)
+
+
+def _read_webm_uint(reader, element, *, signed=False):
+    if not element.size_known:
+        raise OggError('WebM integer element has unknown size')
+    size = element.size
+    if size == 0:
+        return 0
+    if size > 8:
+        raise OggError('WebM integer value exceeds 64 bits')
+    data = reader.exact(element.data_start, size)
+    return int.from_bytes(data, 'big', signed=signed)
+
+
+def _webm_ns_to_opus_samples(nanoseconds):
+    product = nanoseconds * OPUS_RATE
+    if product % _WEBM_NS_PER_SECOND != 0:
+        raise OggError('WebM nanosecond value is not exactly aligned to 48 kHz samples')
+    return product // _WEBM_NS_PER_SECOND
+
+
+def _decode_track_timestamp_scale(data):
+    if len(data) == 8:
+        value = struct.unpack('>d', data)[0]
+    elif len(data) == 4:
+        value = struct.unpack('>f', data)[0]
+    elif 1 <= len(data) <= 8:
+        value = float(int.from_bytes(data, 'big', signed=False))
+    else:
+        raise OggError('invalid TrackTimestampScale')
+    if value != 1.0:
+        raise OggError('TrackTimestampScale must be 1')
+    return 1.0
+
+
+class _WebmToOggConverter:
+    def __init__(self, read_at, length, track_uid, destination):
+        if not callable(read_at):
+            raise OggError('read_at must be callable')
+        if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+            raise OggError('length must be a positive integer')
+        if (isinstance(track_uid, bool) or not isinstance(track_uid, int)
+                or not (1 <= track_uid <= _WEBM_UINT64_MAX)):
+            raise OggError('track_uid must be a non-zero unsigned 64-bit integer')
+        if isinstance(destination, os.PathLike):
+            destination = os.fspath(destination)
+        if isinstance(destination, bytes):
+            destination = os.fsdecode(destination)
+        if not isinstance(destination, str) or not destination:
+            raise OggError('destination must be a non-empty path')
+        self.destination = _destination_path(destination)
+        self.parent = os.path.dirname(self.destination) or '.'
+
+        self.reader = _WebmRangeReader(read_at, length)
+        self.length = length
+        self.track_uid = track_uid
+
+        self.workdir = None
+        self.staging = None
+        self.writer = None
+
+        self.time_scale = 1_000_000
+        self.segment_data_start = 0
+        self.segment_end = 0
+        self.tracks_by_number = {}
+        self.selected_track = None
+        self.selected_head = None
+        self.pre_skip = 0
+
+        self.tracks_pos = None
+        self.tracks_end = None
+        self.tracks_preloaded = False
+        self.seek_track_positions = []
+
+        self.blocks_seen = 0
+        self.packets_seen = 0
+        self.cum_samples = 0
+        self.flushed_samples = 0
+        self.pending_block = None
+        self.final_discard_samples = 0
+
+    def cleanup(self):
+        if self.writer is not None:
+            _close_quietly(self.writer)
+            self.writer = None
+        if self.workdir is not None:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            self.workdir = None
+
+    def run(self):
+        try:
+            self.workdir = tempfile.mkdtemp(
+                prefix='.' + os.path.basename(self.destination) + '.webm-',
+                dir=self.parent)
+            self.staging = os.path.join(self.workdir, 'output.ogg')
+
+            first_cluster = self._parse_segment()
+
+            if self.selected_track is None or self.selected_head is None:
+                raise OggError('requested WebM TrackUID is not an A_OPUS track')
+
+            self.writer = _OggFileWriter(
+                self.staging, self.selected_head, serial=_WEBM_OUTPUT_SERIAL)
+            self.writer.write_tags(_WEBM_OPUS_TAGS)
+
+            self._scan_clusters(first_cluster)
+            self._finish_final_block()
+
+            self.writer.close()
+            self.writer = None
+            self._verify_staging()
+
+            try:
+                os.link(self.staging, self.destination)
+            except FileExistsError as error:
+                raise OggError('destination already exists and must not be overwritten') from error
+
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            self.workdir = None
+            return None
+        except OggError:
+            self.cleanup()
+            raise
+        except OSError as error:
+            self.cleanup()
+            raise OggError('webm_to_ogg failed while reading or writing') from error
+        except Exception as error:
+            self.cleanup()
+            raise OggError('webm_to_ogg failed while converting the WebM archive') from error
+
+    # -- Segment/metadata parsing -----------------------------------------
+
+    def _parse_segment(self):
+        first = _read_webm_element(self.reader, 0, self.length)
+        if first.eid == _WEBM_EBML_HEADER_ID:
+            segment = _read_webm_element(self.reader, first.data_end, self.length)
+        else:
+            segment = first
+
+        if segment.eid != _WEBM_SEGMENT_ID:
+            raise OggError('WebM archive does not begin with an EBML Header and Segment')
+        if segment.data_end != self.length:
+            raise OggError('WebM Segment does not cover the complete archive')
+
+        self.segment_data_start = segment.data_start
+        self.segment_end = segment.data_end
+        segment_data_size = segment.data_end - segment.data_start
+        if segment_data_size > WEBM_SEGMENT_LIMIT:
+            raise OggError('WebM Segment exceeds the 96 MiB limit')
+
+        position = segment.data_start
+        first_cluster = None
+        while position < segment.data_end:
+            element = _read_webm_element(self.reader, position, segment.data_end)
+            if element.eid == _WEBM_SEEKHEAD_ID:
+                self._parse_seek_head(element)
+            elif element.eid == _WEBM_INFO_ID:
+                self._parse_info(element)
+            elif element.eid == _WEBM_TRACKS_ID:
+                self._parse_tracks(element, preloaded=False)
+            elif element.eid == _WEBM_CLUSTER_ID:
+                first_cluster = element
+                break
+            position = element.data_end if element.size_known else segment.data_end
+
+        if self.selected_track is None:
+            if not self.seek_track_positions:
+                raise OggError('Tracks are missing before the first Cluster and no SeekHead locates them')
+            hint_position = self.segment_data_start + self.seek_track_positions[0]
+            if not (self.segment_data_start <= hint_position < self.segment_end):
+                raise OggError('SeekHead Tracks position is outside the Segment')
+            tracks_element = _read_webm_element(
+                self.reader, hint_position, self.segment_end)
+            if tracks_element.eid != _WEBM_TRACKS_ID:
+                raise OggError('SeekHead Tracks position does not point to a Tracks element')
+            self._parse_tracks(tracks_element, preloaded=True)
+
+        if self.seek_track_positions:
+            actual_position = self.tracks_pos - self.segment_data_start
+            if any(position != actual_position for position in self.seek_track_positions):
+                raise OggError('SeekHead Tracks position disagrees with the top-level Tracks element')
+
+        return first_cluster
+
+    def _parse_seek_head(self, element):
+        position = element.data_start
+        while position < element.data_end:
+            entry = _read_webm_element(self.reader, position, element.data_end)
+            if entry.eid == _WEBM_SEEKENTRY_ID:
+                seek_id = None
+                seek_position = None
+                child_position = entry.data_start
+                while child_position < entry.data_end:
+                    child = _read_webm_element(
+                        self.reader, child_position, entry.data_end)
+                    if child.eid == _WEBM_SEEKID_ID:
+                        if not child.size_known or child.size > 8:
+                            raise OggError('invalid SeekID')
+                        seek_id = self.reader.exact(child.data_start, child.size)
+                    elif child.eid == _WEBM_SEEKPOSITION_ID:
+                        seek_position = _read_webm_uint(self.reader, child)
+                    child_position = child.data_end if child.size_known else entry.data_end
+                if seek_id == _WEBM_TRACKS_ID:
+                    if seek_position is None:
+                        raise OggError('SeekHead Tracks entry has no position')
+                    self.seek_track_positions.append(seek_position)
+            position = entry.data_end if entry.size_known else element.data_end
+
+    def _parse_info(self, element):
+        position = element.data_start
+        while position < element.data_end:
+            child = _read_webm_element(self.reader, position, element.data_end)
+            if child.eid == _WEBM_TIMESTAMP_SCALE_ID:
+                scale = _read_webm_uint(self.reader, child)
+                if scale == 0:
+                    raise OggError('TimestampScale must be non-zero')
+                self.time_scale = scale
+            position = child.data_end if child.size_known else element.data_end
+
+    def _parse_track_entry(self, element):
+        track = {
+            'number': None,
+            'uid': None,
+            'type': None,
+            'codec_id': None,
+            'private_offset': None,
+            'private_length': 0,
+            'codec_delay': 0,
+            'timestamp_scale': 1.0,
+            'track_offset': 0,
+            'content_encodings': False,
+        }
+        position = element.data_start
+        while position < element.data_end:
+            child = _read_webm_element(self.reader, position, element.data_end)
+            if child.eid == _WEBM_TRACK_NUMBER_ID:
+                track['number'] = _read_webm_uint(self.reader, child)
+            elif child.eid == _WEBM_TRACK_UID_ID:
+                track['uid'] = _read_webm_uint(self.reader, child)
+            elif child.eid == _WEBM_TRACK_TYPE_ID:
+                track['type'] = _read_webm_uint(self.reader, child)
+            elif child.eid == _WEBM_CODEC_ID_ID:
+                if not child.size_known or not (1 <= child.size <= 64):
+                    raise OggError('invalid WebM CodecID')
+                track['codec_id'] = self.reader.exact(child.data_start, child.size)
+            elif child.eid == _WEBM_CODEC_PRIVATE_ID:
+                if not child.size_known:
+                    raise OggError('CodecPrivate has unknown size')
+                track['private_offset'] = child.data_start
+                track['private_length'] = child.size
+            elif child.eid == _WEBM_CODEC_DELAY_ID:
+                track['codec_delay'] = _read_webm_uint(self.reader, child)
+            elif child.eid == _WEBM_TRACK_TIMESTAMP_SCALE_ID:
+                if not child.size_known or child.size > 8:
+                    raise OggError('invalid TrackTimestampScale')
+                scale_data = self.reader.exact(child.data_start, child.size)
+                track['timestamp_scale'] = _decode_track_timestamp_scale(scale_data)
+            elif child.eid == _WEBM_TRACK_OFFSET_ID:
+                track['track_offset'] = _read_webm_uint(self.reader, child, signed=True)
+            elif child.eid == _WEBM_CONTENT_ENCODINGS_ID:
+                track['content_encodings'] = True
+            position = child.data_end if child.size_known else element.data_end
+        return track
+
+    def _parse_tracks(self, element, *, preloaded):
+        if self.tracks_pos is not None:
+            raise OggError('multiple top-level Tracks elements')
+        self.tracks_pos = element.pos
+        self.tracks_end = element.data_end
+        self.tracks_preloaded = preloaded
+
+        by_number = {}
+        by_uid = {}
+        track_count = 0
+        position = element.data_start
+        while position < element.data_end:
+            child = _read_webm_element(self.reader, position, element.data_end)
+            if child.eid == _WEBM_TRACKENTRY_ID:
+                track_count += 1
+                if track_count > WEBM_TRACK_LIMIT:
+                    raise OggError('WebM archive contains more than four tracks')
+                track = self._parse_track_entry(child)
+                if track['number'] is None or track['number'] == 0:
+                    raise OggError('a TrackEntry has no valid TrackNumber')
+                if track['uid'] is None or track['uid'] == 0:
+                    raise OggError('a TrackEntry has no valid TrackUID')
+                if track['number'] in by_number or track['uid'] in by_uid:
+                    raise OggError('WebM TrackNumber and TrackUID values must be unique')
+                by_number[track['number']] = track
+                by_uid[track['uid']] = track
+            position = child.data_end if child.size_known else element.data_end
+
+        if not by_uid:
+            raise OggError('WebM Tracks element contains no tracks')
+        self.tracks_by_number = by_number
+        selected = by_uid.get(self.track_uid)
+        if selected is None:
+            raise OggError('requested WebM TrackUID was not found')
+        if selected['codec_id'] != b'A_OPUS':
+            raise OggError('requested WebM track is not A_OPUS')
+        if selected['content_encodings']:
+            raise OggError('selected Opus track has content encoding')
+        if selected['track_offset'] != 0:
+            raise OggError('selected Opus track has a non-zero TrackOffset')
+        if selected['timestamp_scale'] != 1.0:
+            raise OggError('selected Opus TrackTimestampScale must be 1')
+        if selected['private_length'] != 19 or selected['private_offset'] is None:
+            raise OggError('selected A_OPUS CodecPrivate must be a 19-byte OpusHead')
+
+        head = self.reader.exact(selected['private_offset'], 19)
+        pre_skip = _parse_opus_head(head)
+        codec_delay_samples = _webm_ns_to_opus_samples(selected['codec_delay'])
+        if codec_delay_samples != pre_skip:
+            raise OggError('WebM CodecDelay does not correspond to the OpusHead pre-skip')
+
+        self.selected_track = selected
+        self.selected_head = head
+        self.pre_skip = pre_skip
+
+    # -- Cluster/Block parsing ---------------------------------------------
+
+    def _scan_clusters(self, first_cluster):
+        cluster = first_cluster
+        while cluster is not None:
+            cluster_limit = cluster.data_end if cluster.size_known else self.segment_end
+            # An unknown-size Cluster immediately followed by the SeekHead-located
+            # Tracks element ends at that real Tracks element's first ID octet.
+            if (not cluster.size_known and self.tracks_preloaded
+                    and cluster.pos < self.tracks_pos <= self.segment_end):
+                cluster_limit = self.tracks_pos
+
+            self._process_cluster(cluster, cluster_limit)
+
+            position = cluster_limit
+            cluster = None
+            while position < self.segment_end:
+                if self.tracks_preloaded and position == self.tracks_pos:
+                    position = self.tracks_end
+                    continue
+                element = _read_webm_element(self.reader, position, self.segment_end)
+                if element.eid == _WEBM_CLUSTER_ID:
+                    cluster = element
+                    break
+                position = element.data_end if element.size_known else self.segment_end
+
+    def _process_cluster(self, cluster, limit):
+        position = cluster.data_start
+        cluster_timestamp = None
+        while position < limit:
+            child = _read_webm_element(self.reader, position, limit)
+            if child.eid == _WEBM_CLUSTER_TIMESTAMP_ID:
+                cluster_timestamp = _read_webm_uint(self.reader, child)
+            elif child.eid == _WEBM_SIMPLE_BLOCK_ID:
+                self.blocks_seen += 1
+                if self.blocks_seen > WEBM_BLOCK_LIMIT:
+                    raise OggError('WebM archive contains more than 32768 Blocks')
+                self._handle_simple_block(child, cluster_timestamp)
+            elif child.eid == _WEBM_BLOCK_GROUP_ID:
+                self.blocks_seen += 1
+                if self.blocks_seen > WEBM_BLOCK_LIMIT:
+                    raise OggError('WebM archive contains more than 32768 Blocks')
+                self._handle_block_group(child, cluster_timestamp)
+            position = child.data_end if child.size_known else limit
+
+    def _read_block_header(self, data_start, data_end):
+        first = self.reader.exact(data_start, 1)[0]
+        track_width = _webm_vint_width(first)
+        header_length = track_width + 3
+        if data_start + header_length > data_end:
+            raise OggError('truncated WebM Block header')
+        raw = bytes((first,))
+        if track_width > 1:
+            raw += self.reader.exact(data_start + 1, track_width - 1)
+        track_number = _decode_webm_vint(raw)
+        metadata = self.reader.exact(data_start + track_width, 3)
+        block_timecode = struct.unpack('>h', metadata[:2])[0]
+        flags = metadata[2]
+        return track_number, header_length, block_timecode, flags
+
+    def _handle_simple_block(self, element, cluster_timestamp):
+        track_number, header_length, block_timecode, flags = self._read_block_header(
+            element.data_start, element.data_end)
+        if track_number != self.selected_track['number']:
+            return
+        if cluster_timestamp is None:
+            raise OggError('Cluster is missing its Timestamp')
+        self._flush_pending_nonfinal()
+        block = self._build_selected_block(
+            element.data_start, element.data_end, header_length, flags,
+            track_number, cluster_timestamp, block_timecode, 0, False)
+        self.pending_block = block
+
+    def _handle_block_group(self, group, cluster_timestamp):
+        block_element = None
+        discard_ns = 0
+        discard_present = False
+        discard_count = 0
+        position = group.data_start
+        while position < group.data_end:
+            child = _read_webm_element(self.reader, position, group.data_end)
+            if child.eid == _WEBM_BLOCK_ID:
+                if block_element is not None:
+                    raise OggError('a BlockGroup contains more than one Block')
+                block_element = child
+            elif child.eid == _WEBM_DISCARD_PADDING_ID:
+                discard_count += 1
+                if discard_count > 1:
+                    raise OggError('a BlockGroup contains more than one DiscardPadding')
+                discard_ns = _read_webm_uint(self.reader, child, signed=True)
+                discard_present = True
+            position = child.data_end if child.size_known else group.data_end
+
+        if block_element is None:
+            raise OggError('BlockGroup is missing its Block')
+        track_number, header_length, block_timecode, flags = self._read_block_header(
+            block_element.data_start, block_element.data_end)
+        if track_number != self.selected_track['number']:
+            return
+        if cluster_timestamp is None:
+            raise OggError('Cluster is missing its Timestamp')
+        self._flush_pending_nonfinal()
+        block = self._build_selected_block(
+            block_element.data_start, block_element.data_end, header_length, flags,
+            track_number, cluster_timestamp, block_timecode,
+            discard_ns, discard_present)
+        self.pending_block = block
+
+    def _check_block_timeline(self, absolute_tick):
+        sample_numerator = absolute_tick * self.time_scale * OPUS_RATE
+        expected_numerator = self.cum_samples * _WEBM_NS_PER_SECOND
+        # One Segment tick spans time_scale nanoseconds; half a tick is the
+        # permitted integer-timestamp quantization error.
+        tolerance_numerator = self.time_scale * (OPUS_RATE // 2)
+        if abs(sample_numerator - expected_numerator) > tolerance_numerator:
+            raise OggError('WebM Block timestamp does not match the accumulated Opus timeline')
+
+    def _lacing_ranges(self, data_start, header_length, data_end, mode):
+        table_position = data_start + header_length
+        if table_position >= data_end:
+            raise OggError('truncated WebM lacing header')
+
+        if mode == 0:
+            length = data_end - table_position
+            if not (1 <= length <= OPUS_AUDIO_PACKET_LIMIT):
+                raise OggError('WebM no-lacing packet has an invalid length')
+            return [(table_position, length)]
+
+        count = self.reader.exact(table_position, 1)[0] + 1
+        if not (1 <= count <= WEBM_PACKETS_PER_BLOCK_LIMIT):
+            raise OggError('WebM Block declares more than eight Opus packets')
+        position = table_position + 1
+
+        if mode == 2:  # Fixed-size lacing.
+            frame_start = position
+            total_length = data_end - frame_start
+            if total_length <= 0 or total_length % count:
+                raise OggError('invalid fixed-size WebM lacing')
+            frame_length = total_length // count
+            if not (1 <= frame_length <= OPUS_AUDIO_PACKET_LIMIT):
+                raise OggError('fixed-size WebM packet has an invalid length')
+            return [(frame_start + index * frame_length, frame_length)
+                    for index in range(count)]
+
+        if mode == 1:  # Xiph lacing: sizes of all but the last packet.
+            known_lengths = []
+            for _ in range(count - 1):
+                size = 0
+                while True:
+                    if position >= data_end:
+                        raise OggError('truncated Xiph lacing table')
+                    octet = self.reader.exact(position, 1)[0]
+                    position += 1
+                    size += octet
+                    if size > OPUS_AUDIO_PACKET_LIMIT:
+                        raise OggError('WebM laced Opus packet exceeds 4096 bytes')
+                    if octet != 255:
+                        break
+                known_lengths.append(size)
+
+            frame_start = position
+            last_length = data_end - frame_start - sum(known_lengths)
+            if not (1 <= last_length <= OPUS_AUDIO_PACKET_LIMIT):
+                raise OggError('invalid last Xiph-laced Opus packet length')
+            ranges = []
+            cursor = frame_start
+            for length in known_lengths:
+                ranges.append((cursor, length))
+                cursor += length
+            ranges.append((cursor, last_length))
+            if cursor + last_length != data_end:
+                raise OggError('Xiph lacing frame boundary mismatch')
+            return ranges
+
+        if mode == 3:  # EBML lacing.
+            first_value, width = self._read_lacing_vint(position, data_end)
+            position += width
+            if not (1 <= first_value <= OPUS_AUDIO_PACKET_LIMIT):
+                raise OggError('invalid EBML-laced first packet length')
+            known_lengths = [first_value]
+            previous = first_value
+
+            for _ in range(count - 2):
+                unsigned_value, width = self._read_lacing_vint(position, data_end)
+                position += width
+                bias = (1 << (7 * width - 1)) - 1
+                delta = unsigned_value - bias
+                current = previous + delta
+                if not (1 <= current <= OPUS_AUDIO_PACKET_LIMIT):
+                    raise OggError('invalid EBML-laced Opus packet length')
+                known_lengths.append(current)
+                previous = current
+
+            frame_start = position
+            last_length = data_end - frame_start - sum(known_lengths)
+            if not (1 <= last_length <= OPUS_AUDIO_PACKET_LIMIT):
+                raise OggError('invalid last EBML-laced Opus packet length')
+            ranges = []
+            cursor = frame_start
+            for length in known_lengths:
+                ranges.append((cursor, length))
+                cursor += length
+            ranges.append((cursor, last_length))
+            if cursor + last_length != data_end:
+                raise OggError('EBML lacing frame boundary mismatch')
+            return ranges
+
+        raise OggError('unsupported WebM lacing mode')
+
+    def _read_lacing_vint(self, position, end):
+        if position >= end:
+            raise OggError('truncated EBML lacing size')
+        first = self.reader.exact(position, 1)[0]
+        width = _webm_vint_width(first)
+        if position + width > end:
+            raise OggError('truncated EBML lacing size')
+        raw = bytes((first,))
+        if width > 1:
+            raw += self.reader.exact(position + 1, width - 1)
+        return _decode_webm_vint(raw), width
+
+    def _build_selected_block(self, data_start, data_end, header_length, flags,
+                              track_number, cluster_timestamp, block_timecode,
+                              discard_ns, discard_present):
+        lacing_mode = (flags & 0x06) >> 1
+        absolute_tick = cluster_timestamp + block_timecode
+        self._check_block_timeline(absolute_tick)
+
+        ranges = self._lacing_ranges(
+            data_start, header_length, data_end, lacing_mode)
+        packets = []
+        durations = []
+        for offset, length in ranges:
+            if self.packets_seen >= WEBM_PACKET_LIMIT:
+                raise OggError('selected WebM track contains more than 4092 Opus packets')
+            packet = self.reader.exact(offset, length)
+            duration = _opus_packet_duration(packet)
+            self.packets_seen += 1
+            packets.append(packet)
+            durations.append(duration)
+
+        self.cum_samples += sum(durations)
+        discard_samples = 0
+        if discard_present:
+            discard_samples = _webm_ns_to_opus_samples(discard_ns)
+
+        return _WebmBlock(track_number, absolute_tick, packets, durations,
+                          discard_ns, discard_present, discard_samples)
+
+    # -- Output sequencing and publication ---------------------------------
+
+    def _write_block(self, block, final, discard_samples=0):
+        base = self.flushed_samples
+        for index, (packet, duration) in enumerate(zip(block.packets, block.durations)):
+            end_sample = base + duration
+            is_last_packet = index == len(block.packets) - 1
+            if final and is_last_packet:
+                granule = self.cum_samples - discard_samples
+                eos = True
+            else:
+                granule = end_sample
+                eos = False
+            self.writer.write_audio_packet(packet, granule, eos)
+            base = end_sample
+        self.flushed_samples = base
+
+    def _flush_pending_nonfinal(self):
+        if self.pending_block is None:
+            return
+        block = self.pending_block
+        if block.discard_present and block.discard_samples != 0:
+            raise OggError('DiscardPadding is allowed only on the final selected Block')
+        self._write_block(block, False)
+        self.pending_block = None
+
+    def _finish_final_block(self):
+        block = self.pending_block
+        if block is None:
+            raise OggError('WebM selected track contains no complete Opus packets')
+
+        discard_samples = 0
+        if block.discard_present and block.discard_ns != 0:
+            if block.discard_ns < 0 or block.discard_samples <= 0:
+                raise OggError('final DiscardPadding must be positive')
+            discard_samples = block.discard_samples
+            if discard_samples > block.last_duration:
+                raise OggError('DiscardPadding exceeds the final Opus packet duration')
+
+        eos_granule = self.cum_samples - discard_samples
+        if eos_granule <= self.pre_skip:
+            raise OggError('converted WebM Opus track has no audible sample after pre-skip and trim')
+
+        self.final_discard_samples = discard_samples
+        self._write_block(block, True, discard_samples)
+        self.pending_block = None
+
+    def _verify_staging(self):
+        size = os.path.getsize(self.staging)
+        with open(self.staging, 'rb') as handle:
+            def file_read_at(offset, read_size):
+                handle.seek(offset)
+                return handle.read(read_size)
+
+            volume = _scan_opus_volume(_ArchiveReader(file_read_at), size)
+
+        if volume.head != self.selected_head:
+            raise OggError('rendered Ogg OpusHead does not preserve the WebM CodecPrivate')
+        if volume.tags != _WEBM_OPUS_TAGS:
+            raise OggError('rendered Ogg OpusTags are invalid or incomplete')
+        if volume.audio_count != self.packets_seen:
+            raise OggError('rendered Ogg packet count does not match the WebM track')
+        expected_eos = self.cum_samples - self.final_discard_samples
+        if volume.eos_granule != expected_eos:
+            raise OggError('rendered Ogg EOS timestamp does not match the WebM timeline')
+
+
+def webm_to_ogg(read_at, length, track_uid, destination):
+    """Losslessly remux the selected WebM ``TrackUID`` into one Ogg Opus file.
+
+    The source is parsed through the random-access ``read_at`` interface.  The
+    selected Opus packets are preserved byte-for-byte and ordered by their
+    WebM Block/lacing sequence.  Timestamps are validated against the Opus
+    packet durations, the OpusHead pre-skip/CodecDelay pair and the final
+    DiscardPadding.  The destination is published only after the complete
+    source and the rendered Ogg volume have been checked.  Any format,
+    timeline or I/O failure raises :class:`OggError`, removes the private
+    staging area and leaves an existing destination untouched.
+    """
+    return _WebmToOggConverter(read_at, length, track_uid, destination).run()
