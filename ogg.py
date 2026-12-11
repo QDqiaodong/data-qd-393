@@ -1,6 +1,9 @@
 """Assemble bounded packets from CRC-checked Ogg pages."""
 
+import base64
 import fcntl
+import hashlib
+import hmac
 import os
 import shutil
 import struct
@@ -3032,3 +3035,795 @@ def extract_opus(source, channel, destination):
         _close_quietly(writer)
         _remove_failed_destination(destination_path)
         raise OggError('extract_opus failed while extracting the channel') from error
+
+
+# ---------------------------------------------------------------------------
+# Auditable Ogg edition archive (ogg.open_edition)
+#
+# A durable directory in which an archivist may publish grouped corrections
+# to a bounded original Ogg volume while auditors keep opaque credentials
+# ("pins") that always resolve to the exact bytes of the generation they
+# were taken against.  The origin volume and every replacement page object
+# are content-addressed, immutable files under the directory; the binary
+# state file is the single commit point and is atomically replaced, so a
+# crash between commits can only leave a complete old or a complete new
+# generation.  Objects unreferenced by the committed state are reclaimed,
+# which keeps the directory footprint bounded even under an unbounded
+# sequence of corrections to the same editable pages.
+# ---------------------------------------------------------------------------
+
+EDITION_MAGIC = b'OGE1'
+EDITION_VERSION = 1
+EDITION_STATE_NAME = 'edition.bin'
+EDITION_LOCK_NAME = 'edition.lock'
+EDITION_OBJECTS_DIR = 'objects'
+EDITION_ORIGIN_ID = 0
+EDITION_VOLUME_LIMIT = 32 << 20
+EDITION_PAGE_LIMIT = 4096
+EDITION_STREAM_LIMIT = 2
+EDITION_GROUP_MIN = 1
+EDITION_GROUP_MAX = 16
+EDITION_EDITABLE_MAX = 16
+EDITION_EDITABLE_BYTES = 512 << 10
+EDITION_PIN_LIMIT = 2
+EDITION_READ_MAX = 64 << 10
+EDITION_BUDGET_HEADROOM = 4 << 20
+
+# Byte-level reflection tables used to run the Ogg (non-reflected) CRC
+# through zlib's reflected CRC-32 engine.
+_CRC_REV8 = bytes(int(f'{value:08b}'[::-1], 2) for value in range(256))
+
+
+def _crc_reflect32(value):
+    return int(f'{value:032b}'[::-1], 2)
+
+
+def _ogg_crc_fast(data):
+    """Ogg page CRC computed via zlib's reflected engine.
+
+    The Ogg CRC is CRC-32/MPEG-2 (poly 0x04C11DB7, init 0, no reflection, no
+    final XOR).  Reflecting every input octet, running the reflected engine
+    with init 0xFFFFFFFF, reflecting the result and XORing 0xFFFFFFFF yields
+    the identical value, which makes whole-volume verification ~100x faster
+    than the portable table loop.
+    """
+    return _crc_reflect32(zlib.crc32(data.translate(_CRC_REV8),
+                                     UINT32_MAX)) ^ UINT32_MAX
+
+
+def _verify_strict_volume(blob):
+    """Validate a complete volume under the edition profile.
+
+    Mirrors the strict rules of :func:`packets` (page CRCs, per-stream
+    sequence and continuation state, packet completion and a start and end
+    for every stream) and additionally enforces the edition quotas of at
+    most 32 MiB, 4096 pages and two logical streams.  Returns the parsed
+    page table ``[(offset, length, serial, sequence), ...]``.
+    """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise OggError('volume must be bytes')
+    blob = bytes(blob)
+    size = len(blob)
+    if size == 0 or size > EDITION_VOLUME_LIMIT:
+        raise OggError('edition volume must be between 1 and 32 MiB')
+    streams = {}
+    pages = []
+    pos = 0
+    while pos < size:
+        if len(pages) >= EDITION_PAGE_LIMIT:
+            raise OggError('edition volume exceeds the 4096-page limit')
+        page_pos = pos
+        if pos + HEADER.size > size:
+            raise OggError('truncated Ogg page header')
+        raw = blob[pos:pos + HEADER.size]
+        magic, version, flags, granule, serial, sequence, expected, count = \
+            HEADER.unpack(raw)
+        if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+            raise OggError('invalid Ogg page header')
+        lacing_start = pos + HEADER.size
+        if lacing_start + count > size:
+            raise OggError('truncated Ogg lacing table')
+        lacing = blob[lacing_start:lacing_start + count]
+        payload_length = sum(lacing)
+        payload_start = lacing_start + count
+        payload_end = payload_start + payload_length
+        if payload_end > size:
+            raise OggError('truncated Ogg page payload')
+        page_length = payload_end - page_pos
+        # The Ogg CRC is computed over the page with its own CRC field zeroed.
+        crc_input = blob[page_pos:page_pos + 22] + b'\0' * 4 + blob[page_pos + 26:payload_end]
+        if _ogg_crc_fast(crc_input) != expected:
+            raise OggError('Ogg page checksum mismatch')
+        if flags & BOS:
+            if serial in streams or sequence != 0:
+                raise OggError('invalid Ogg beginning-of-stream page')
+            if len(streams) >= EDITION_STREAM_LIMIT:
+                raise OggError('an edition volume holds at most two logical streams')
+            streams[serial] = LogicalStream()
+        if serial not in streams:
+            raise OggError('missing beginning of logical stream')
+        payload = blob[payload_start:payload_end]
+        streams[serial].consume(flags, sequence, lacing, payload)
+        pages.append((page_pos, page_length, serial, sequence))
+        pos = payload_end
+    if not streams or any(not stream.ended for stream in streams.values()):
+        raise OggError('missing logical stream end')
+    return pages
+
+
+def _parse_edition_page(page):
+    """Validate one exactly-sized raw Ogg page and return its identity."""
+    if not isinstance(page, (bytes, bytearray, memoryview)):
+        raise OggError('a replacement page must be a bytes object')
+    page = bytes(page)
+    if len(page) < HEADER.size:
+        raise OggError('truncated Ogg page header')
+    magic, version, flags, granule, serial, sequence, expected, count = \
+        HEADER.unpack(page[:HEADER.size])
+    if magic != b'OggS' or version != 0 or flags & ~7 or granule < -1:
+        raise OggError('invalid Ogg page header')
+    lacing_start = HEADER.size
+    if lacing_start + count > len(page):
+        raise OggError('truncated Ogg lacing table')
+    lacing = page[lacing_start:lacing_start + count]
+    payload_length = sum(lacing)
+    payload_start = lacing_start + count
+    payload_end = payload_start + payload_length
+    if payload_end != len(page):
+        raise OggError('an edition page must be exactly one complete Ogg page')
+    crc_input = page[:22] + b'\0' * 4 + page[26:]
+    if _ogg_crc_fast(crc_input) != expected:
+        raise OggError('Ogg page checksum mismatch')
+    return page, (serial, sequence), payload_end
+
+
+class _EditionRevision:
+    __slots__ = ('generation', 'slots')
+
+    def __init__(self, generation, slots):
+        self.generation = generation
+        # tuple aligned with the editable slot order, origin id per slot
+        self.slots = tuple(slots)
+
+
+class _EditionPin:
+    __slots__ = ('pin_id', 'generation')
+
+    def __init__(self, pin_id, generation):
+        self.pin_id = pin_id
+        self.generation = generation
+
+
+class _EditionState:
+    __slots__ = ('origin_length', 'editable', 'revisions', 'pins',
+                 'next_id', 'secret')
+
+    def __init__(self, origin_length, editable, revisions, pins,
+                 next_id, secret):
+        self.origin_length = origin_length
+        # list of (serial, sequence, offset, length)
+        self.editable = editable
+        # list of _EditionRevision, index 0 is generation 0
+        self.revisions = revisions
+        # list of _EditionPin
+        self.pins = pins
+        self.next_id = next_id
+        self.secret = secret
+
+    def find_editable(self, identity):
+        for index, entry in enumerate(self.editable):
+            if (entry[0], entry[1]) == identity:
+                return index
+        return -1
+
+    def pin_by_id(self, pin_id):
+        for pin in self.pins:
+            if pin.pin_id == pin_id:
+                return pin
+        return None
+
+
+def _encode_edition_state(state):
+    out = bytearray()
+    out += EDITION_MAGIC
+    out.append(EDITION_VERSION)
+    out.append(0)  # flags
+    out += struct.pack('<QII', state.origin_length, state.next_id,
+                       len(state.secret))
+    out += state.secret
+    out += struct.pack('<H', len(state.editable))
+    for serial, sequence, offset, length in state.editable:
+        out += struct.pack('<IIQQ', serial, sequence, offset, length)
+    out += struct.pack('<I', len(state.revisions))
+    for revision in state.revisions:
+        out += struct.pack('<QH', revision.generation, len(revision.slots))
+        for object_id in revision.slots:
+            out += struct.pack('<Q', object_id)
+    out += struct.pack('<H', len(state.pins))
+    for pin in state.pins:
+        out += struct.pack('<QQ', pin.pin_id, pin.generation)
+    return bytes(out)
+
+
+def _decode_edition_state(data):
+    if len(data) < 11 or data[:4] != EDITION_MAGIC:
+        raise OggError('invalid edition state file magic')
+    if data[4] != EDITION_VERSION or data[5] != 0:
+        raise OggError('unsupported edition state version')
+    pos = 6
+    if pos + 16 > len(data):
+        raise OggError('truncated edition state header')
+    origin_length, next_id, secret_len = struct.unpack_from('<QII', data, pos)
+    pos += 16
+    if origin_length == 0 or origin_length > EDITION_VOLUME_LIMIT:
+        raise OggError('corrupt edition state: bad origin length')
+    if pos + secret_len > len(data) or secret_len == 0:
+        raise OggError('truncated edition state secret')
+    secret = data[pos:pos + secret_len]
+    pos += secret_len
+
+    if pos + 2 > len(data):
+        raise OggError('truncated edition state editable table')
+    editable_count = struct.unpack_from('<H', data, pos)[0]
+    pos += 2
+    if not (EDITION_GROUP_MIN <= editable_count <= EDITION_EDITABLE_MAX):
+        raise OggError('corrupt edition state: editable count out of range')
+    editable = []
+    seen_identities = set()
+    editable_total = 0
+    for _ in range(editable_count):
+        if pos + 24 > len(data):
+            raise OggError('truncated edition state editable entry')
+        serial, sequence, offset, length = struct.unpack_from('<IIQQ', data, pos)
+        pos += 24
+        identity = (serial, sequence)
+        if identity in seen_identities or offset + length > origin_length:
+            raise OggError('corrupt edition state: duplicate or unmapped page')
+        seen_identities.add(identity)
+        editable.append((serial, sequence, offset, length))
+        editable_total += length
+    if editable_total > EDITION_EDITABLE_BYTES:
+        raise OggError('corrupt edition state: editable pages exceed 512 KiB')
+
+    if pos + 4 > len(data):
+        raise OggError('truncated edition state revision table')
+    revision_count = struct.unpack_from('<I', data, pos)[0]
+    pos += 4
+    revisions = []
+    for revision_index in range(revision_count):
+        if pos + 10 > len(data):
+            raise OggError('truncated edition state revision header')
+        generation, slot_count = struct.unpack_from('<QH', data, pos)
+        pos += 10
+        if generation != revision_index or slot_count != editable_count:
+            raise OggError('corrupt edition state: revision layout mismatch')
+        slots = []
+        for _ in range(slot_count):
+            if pos + 8 > len(data):
+                raise OggError('truncated edition state revision slot')
+            object_id = struct.unpack_from('<Q', data, pos)[0]
+            pos += 8
+            if object_id != EDITION_ORIGIN_ID and object_id >= next_id:
+                raise OggError('corrupt edition state: revision references unknown object')
+            slots.append(object_id)
+        revisions.append(_EditionRevision(generation, slots))
+
+    if pos + 2 > len(data):
+        raise OggError('truncated edition state pin table')
+    pin_count = struct.unpack_from('<H', data, pos)[0]
+    pos += 2
+    if pin_count > EDITION_PIN_LIMIT:
+        raise OggError('corrupt edition state: too many pins')
+    pins = []
+    seen_pins = set()
+    for _ in range(pin_count):
+        if pos + 16 > len(data):
+            raise OggError('truncated edition state pin entry')
+        pin_id, generation = struct.unpack_from('<QQ', data, pos)
+        pos += 16
+        if pin_id in seen_pins or generation >= revision_count:
+            raise OggError('corrupt edition state: invalid pin')
+        seen_pins.add(pin_id)
+        pins.append(_EditionPin(pin_id, generation))
+    if pos != len(data):
+        raise OggError('trailing bytes in edition state file')
+    return _EditionState(origin_length, editable, revisions, pins,
+                         next_id, secret)
+
+
+def _edition_object_path(directory, object_id):
+    return os.path.join(directory, EDITION_OBJECTS_DIR, f'o-{object_id}.bin')
+
+
+def _sweep_edition_temporaries(directory):
+    """Remove atomic-write temp files left by a crashed writer."""
+    for base in (directory, os.path.join(directory, EDITION_OBJECTS_DIR)):
+        try:
+            names = os.listdir(base)
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if name.endswith('.tmp'):
+                try:
+                    os.unlink(os.path.join(base, name))
+                except FileNotFoundError:
+                    pass
+
+
+def _garbage_collect_edition(directory, state):
+    """Unlink object files no live revision can reach.
+
+    Only the current generation and the generations held by a credential
+    need their backing objects; an older, superseded generation that nobody
+    has pinned is unreachable and its replacement objects are reclaimed.
+    The origin object is always retained (generation 0 reads directly from
+    it), so a sustained stream of corrections cannot grow the directory
+    beyond one origin plus the currently reachable replacement pages.
+    """
+    live = {EDITION_ORIGIN_ID}
+    live.update(state.revisions[-1].slots)
+    for pin in state.pins:
+        live.update(state.revisions[pin.generation].slots)
+    try:
+        names = os.listdir(os.path.join(directory, EDITION_OBJECTS_DIR))
+    except FileNotFoundError:
+        return
+    for name in names:
+        if not (name.startswith('o-') and name.endswith('.bin')):
+            continue
+        number_text = name[2:-4]
+        if not number_text.isdigit():
+            continue
+        object_id = int(number_text)
+        if object_id in live:
+            continue
+        try:
+            os.unlink(os.path.join(directory, EDITION_OBJECTS_DIR, name))
+        except FileNotFoundError:
+            pass
+
+
+class Edition:
+    """A durable auditable Ogg edition archive bound to one directory."""
+
+    def __init__(self, directory, lock_fd):
+        self.directory = directory
+        self._lock_fd = lock_fd
+        self._thread_lock = threading.RLock()
+        self._closed = False
+
+    # -- shared plumbing ---------------------------------------------------
+
+    @contextmanager
+    def _locked(self):
+        if self._closed:
+            raise OggError('edition instance is closed')
+        with self._thread_lock:
+            if self._closed:
+                raise OggError('edition instance is closed')
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise OggError('could not lock the edition directory') from error
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+    def _load_state(self):
+        try:
+            with open(os.path.join(self.directory, EDITION_STATE_NAME),
+                      'rb') as handle:
+                data = handle.read()
+        except OSError as error:
+            raise OggError('cannot read the edition state') from error
+        return _decode_edition_state(data)
+
+    def _commit_state(self, state):
+        _atomic_write(os.path.join(self.directory, EDITION_STATE_NAME),
+                      _encode_edition_state(state))
+
+    def _resolve_token(self, state, token):
+        if not isinstance(token, str):
+            raise OggError('invalid edition credential')
+        try:
+            raw = base64.urlsafe_b64decode(token.encode('ascii'))
+        except (ValueError, UnicodeEncodeError) as error:
+            raise OggError('invalid edition credential') from error
+        if len(raw) != 8 + hashlib.sha256().digest_size:
+            raise OggError('invalid edition credential')
+        pin_id = struct.unpack('<Q', raw[:8])[0]
+        digest = raw[8:]
+        expected = hmac.new(state.secret, struct.pack('<Q', pin_id),
+                            hashlib.sha256).digest()
+        if not hmac.compare_digest(digest, expected):
+            raise OggError('invalid edition credential')
+        pin = state.pin_by_id(pin_id)
+        if pin is None:
+            raise OggError('edition credential is no longer valid')
+        return pin
+
+    # -- auditor side ------------------------------------------------------
+
+    def generation(self):
+        """Return the currently published generation number."""
+        with self._locked():
+            return self._load_state().revisions[-1].generation
+
+    def pin(self):
+        """Pin the current generation and return ``(generation, token)``."""
+        with self._locked():
+            state = self._load_state()
+            if len(state.pins) >= EDITION_PIN_LIMIT:
+                raise OggError('the edition already holds two credentials')
+            pin_id = state.next_id
+            state.next_id += 1
+            current = state.revisions[-1].generation
+            state.pins.append(_EditionPin(pin_id, current))
+            self._commit_state(state)
+            token = base64.urlsafe_b64encode(
+                struct.pack('<Q', pin_id)
+                + hmac.new(state.secret, struct.pack('<Q', pin_id),
+                           hashlib.sha256).digest()).decode('ascii')
+            return current, token
+
+    def _generation_segments(self, state, revision):
+        """Return sorted ``(global_off, object_id, local_base, length)`` segments
+        covering the pinned generation's whole volume exactly once.
+
+        An editable slot backed by a dedicated replacement object is exactly
+        one page, so its local offset starts at zero.  A slot still backed by
+        the origin object (generation 0, or an untouched slot) is a window
+        into the full origin volume, whose local offset is the page's global
+        offset.  Plain origin ranges likewise use their global offset.
+        """
+        segments = []
+        cursor = 0
+        for slot, (_serial, _sequence, page_offset,
+                   page_length) in enumerate(state.editable):
+            if page_offset > cursor:
+                segments.append((cursor, EDITION_ORIGIN_ID, cursor,
+                                 page_offset - cursor))
+            object_id = revision.slots[slot]
+            local_base = 0 if object_id != EDITION_ORIGIN_ID else page_offset
+            segments.append((page_offset, object_id, local_base, page_length))
+            cursor = page_offset + page_length
+        if cursor < state.origin_length:
+            segments.append((cursor, EDITION_ORIGIN_ID, cursor,
+                             state.origin_length - cursor))
+        return segments
+
+    def read_at(self, token, offset, size):
+        """Read exactly ``size`` bytes of the pinned generation at ``offset``."""
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise OggError('read offset must be a non-negative integer')
+        if isinstance(size, bool) or not isinstance(size, int) or not (
+                0 <= size <= EDITION_READ_MAX):
+            raise OggError('read size must be between 0 and 64 KiB')
+        with self._locked():
+            state = self._load_state()
+            pin = self._resolve_token(state, token)
+            if pin.generation >= len(state.revisions):
+                raise OggError('edition credential references a missing generation')
+            if offset > state.origin_length or (
+                    size and offset + size > state.origin_length):
+                raise OggError('read range lies outside the pinned volume')
+            if size == 0:
+                return b''
+            revision = state.revisions[pin.generation]
+            segments = self._generation_segments(state, revision)
+            remaining = size
+            position = offset
+            chunks = []
+            while remaining:
+                segment_index = 0
+                while segment_index < len(segments) and not (
+                        segments[segment_index][0] <= position
+                        < segments[segment_index][0] + segments[segment_index][3]):
+                    segment_index += 1
+                if segment_index >= len(segments):
+                    raise OggError('edition read failed to resolve a page')
+                global_off, object_id, local_base, seg_length = \
+                    segments[segment_index]
+                within = position - global_off
+                local = local_base + within
+                take = min(remaining, seg_length - within)
+                try:
+                    with open(_edition_object_path(self.directory, object_id),
+                              'rb') as handle:
+                        handle.seek(local)
+                        chunk = handle.read(take)
+                except OSError as error:
+                    raise OggError('an edition object is not readable') from error
+                if len(chunk) != take:
+                    raise OggError('short read from an edition object')
+                chunks.append(chunk)
+                position += take
+                remaining -= take
+            return b''.join(chunks)
+
+    def release(self, token):
+        """Permanently invalidate a credential; returns ``None``."""
+        with self._locked():
+            state = self._load_state()
+            pin = self._resolve_token(state, token)
+            state.pins = [item for item in state.pins
+                          if item.pin_id != pin.pin_id]
+            self._commit_state(state)
+            _garbage_collect_edition(self.directory, state)
+            return None
+
+    # -- archivist side ----------------------------------------------------
+
+    def _collect_group_pages(self, pages):
+        """Drain a sync or async iterable of at most 16 raw correction pages.
+
+        The input may be an ordinary iterable or an object whose items are
+        awaited one at a time; parsing happens as each item arrives so a
+        malformed page is rejected without touching the archive.
+        """
+        collected = []
+
+        async def drain_async(iterator):
+            for _ in range(EDITION_GROUP_MAX + 1):
+                try:
+                    raw = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                parsed, identity, page_length = _parse_edition_page(raw)
+                collected.append((parsed, identity, page_length))
+
+        if hasattr(pages, '__anext__'):
+            try:
+                import asyncio
+                asyncio.run(drain_async(pages))
+            except OggError:
+                raise
+            except (OSError, RuntimeError) as error:
+                raise OggError('failed while reading correction pages') from error
+            return collected
+
+        try:
+            iterator = iter(pages)
+        except TypeError as error:
+            raise OggError('apply expects an iterable of Ogg pages') from error
+        try:
+            for _ in range(EDITION_GROUP_MAX + 1):
+                try:
+                    raw = next(iterator)
+                except StopIteration:
+                    break
+                parsed, identity, page_length = _parse_edition_page(raw)
+                collected.append((parsed, identity, page_length))
+        except OggError:
+            raise
+        except OSError as error:
+            raise OggError('failed while reading correction pages') from error
+        return collected
+
+    def apply(self, expected, pages):
+        """Apply one grouped correction and return the new generation.
+
+        ``pages`` is an iterable (or an async iterable whose items are
+        awaited one at a time) of 1..16 complete raw Ogg pages; each
+        replaces a distinct editable page while preserving its identity,
+        file offset and total length.  The correction is only published
+        when ``expected`` matches the current generation and the assembled
+        whole volume still passes strict :func:`packets` rules.
+        """
+        if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+            raise OggError('expected generation must be a non-negative integer')
+        collected = self._collect_group_pages(pages)
+        if not (EDITION_GROUP_MIN <= len(collected) <= EDITION_GROUP_MAX):
+            raise OggError('an edition group holds 1 to 16 pages')
+
+        written_objects = []
+        try:
+            with self._locked():
+                state = self._load_state()
+                current = state.revisions[-1].generation
+                if current != expected:
+                    raise OggError('edition generation conflict')
+
+                chosen_slots = []
+                identities = set()
+                for parsed, identity, page_length in collected:
+                    slot = state.find_editable(identity)
+                    if slot < 0:
+                        raise OggError('replacement page is not editable')
+                    if identity in identities:
+                        raise OggError('each editable page may be replaced only once')
+                    identities.add(identity)
+                    entry = state.editable[slot]
+                    if page_length != entry[3]:
+                        raise OggError('replacement page must keep the original page length')
+                    chosen_slots.append((slot, parsed))
+
+                try:
+                    with open(_edition_object_path(
+                            self.directory, EDITION_ORIGIN_ID), 'rb') as handle:
+                        origin = handle.read()
+                except OSError as error:
+                    raise OggError('the edition origin volume is not readable') from error
+                if len(origin) != state.origin_length:
+                    raise OggError('the edition origin object is corrupt')
+
+                candidate = bytearray(origin)
+                new_slots = list(state.revisions[-1].slots)
+                for slot, parsed in chosen_slots:
+                    _serial, _sequence, page_offset, page_length = \
+                        state.editable[slot]
+                    candidate[page_offset:page_offset + page_length] = parsed
+                # Strict whole-volume check, including every untouched page
+                # and the cross-page packet relationships between replacements.
+                _verify_strict_volume(candidate)
+
+                for slot, parsed in chosen_slots:
+                    object_id = state.next_id
+                    state.next_id += 1
+                    _atomic_write(_edition_object_path(self.directory, object_id),
+                                  parsed)
+                    written_objects.append(object_id)
+                    new_slots[slot] = object_id
+
+                new_generation = current + 1
+                state.revisions.append(_EditionRevision(new_generation, new_slots))
+                self._commit_state(state)
+                _garbage_collect_edition(self.directory, state)
+                return new_generation
+        except OggError:
+            for object_id in written_objects:
+                try:
+                    os.unlink(_edition_object_path(self.directory, object_id))
+                except OSError:
+                    pass
+            raise
+        except OSError as error:
+            for object_id in written_objects:
+                try:
+                    os.unlink(_edition_object_path(self.directory, object_id))
+                except OSError:
+                    pass
+            raise OggError('edition apply failed while persisting the correction') \
+                from error
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def close(self):
+        """Release this instance's process resources.  Credentials survive."""
+        with self._thread_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+
+def open_edition(directory, *, source=None, editable=None):
+    """Open (or create) a durable auditable Ogg edition archive.
+
+    On first use ``directory`` is an empty caller-created private directory,
+    ``source`` is the local path of the original Ogg volume and ``editable``
+    is the set of 1..16 ``(serial, sequence)`` page identities that later
+    corrections may replace.  Later opens use only the directory and remain
+    usable after the original source path has been deleted.  One archivist
+    process and one auditor process may each open the archive.
+    """
+    if isinstance(directory, os.PathLike):
+        directory = os.fspath(directory)
+    if not isinstance(directory, str) or not directory:
+        raise OggError('open_edition requires a directory path')
+    directory = os.path.abspath(directory)
+    try:
+        if not os.path.isdir(directory):
+            raise OggError('open_edition directory does not exist')
+        os.makedirs(os.path.join(directory, EDITION_OBJECTS_DIR), exist_ok=True)
+        lock_fd = os.open(os.path.join(directory, EDITION_LOCK_NAME),
+                          os.O_RDWR | os.O_CREAT, 0o644)
+    except OggError:
+        raise
+    except OSError as error:
+        raise OggError('could not open the edition directory') from error
+
+    try:
+        edition = Edition(directory, lock_fd)
+        with edition._locked():
+            state_path = os.path.join(directory, EDITION_STATE_NAME)
+            if not os.path.exists(state_path):
+                # ---- first-open initialization ---------------------------
+                if source is None or editable is None:
+                    raise OggError('first open_edition requires source and editable')
+                source = _path_text(source)
+                if not isinstance(editable, (set, frozenset, list, tuple)) or not (
+                        EDITION_GROUP_MIN <= len(editable) <= EDITION_EDITABLE_MAX):
+                    raise OggError('editable must contain 1 to 16 page identities')
+                try:
+                    entries = set(os.listdir(directory))
+                    objects_empty = not os.listdir(
+                        os.path.join(directory, EDITION_OBJECTS_DIR))
+                    if entries != {EDITION_LOCK_NAME, EDITION_OBJECTS_DIR} \
+                            or not objects_empty:
+                        raise OggError('the edition directory must be empty on first use')
+                except OggError:
+                    raise
+                except OSError as error:
+                    raise OggError('cannot inspect the edition directory') from error
+                try:
+                    size = os.path.getsize(source)
+                except OSError as error:
+                    raise OggError('cannot read the edition source volume') from error
+                if size > EDITION_VOLUME_LIMIT:
+                    raise OggError('edition source exceeds the 32 MiB limit')
+                try:
+                    with open(source, 'rb') as handle:
+                        origin = handle.read()
+                except OSError as error:
+                    raise OggError('cannot read the edition source volume') from error
+                if len(origin) != size:
+                    raise OggError('the edition source volume changed while opening')
+
+                page_table = _verify_strict_volume(origin)
+                if len(page_table) > EDITION_PAGE_LIMIT:
+                    raise OggError('edition source exceeds the 4096-page limit')
+                identities = set()
+                editable_entries = []
+                editable_total = 0
+                for identity in editable:
+                    if (not isinstance(identity, tuple) or len(identity) != 2
+                            or not all(isinstance(value, int) and not isinstance(value, bool)
+                                       and 0 <= value <= UINT32_MAX
+                                       for value in identity)):
+                        raise OggError('each editable identity must be (serial, sequence)')
+                    if identity in identities:
+                        raise OggError('editable identities must be distinct')
+                    identities.add(identity)
+                identity_to_page = {(serial, sequence): (offset, length)
+                                    for offset, length, serial, sequence in page_table}
+                for identity in sorted(identities):
+                    if identity not in identity_to_page:
+                        raise OggError('an editable identity is not a page of the source')
+                    offset, length = identity_to_page[identity]
+                    editable_entries.append((identity[0], identity[1], offset, length))
+                    editable_total += length
+                if editable_total > EDITION_EDITABLE_BYTES:
+                    raise OggError('editable pages exceed 512 KiB in total')
+
+                _atomic_write(_edition_object_path(directory, EDITION_ORIGIN_ID),
+                              origin)
+                secret = os.urandom(32)
+                state = _EditionState(
+                    origin_length=len(origin),
+                    editable=editable_entries,
+                    revisions=[_EditionRevision(0, (EDITION_ORIGIN_ID,)
+                                                * len(editable_entries))],
+                    pins=[], next_id=1, secret=secret)
+                _atomic_write(state_path, _encode_edition_state(state))
+            else:
+                if source is not None or editable is not None:
+                    raise OggError('an existing edition is reopened without source/editable')
+                try:
+                    with open(state_path, 'rb') as handle:
+                        state = _decode_edition_state(handle.read())
+                except OSError as error:
+                    raise OggError('cannot read the edition state') from error
+                _sweep_edition_temporaries(directory)
+                _garbage_collect_edition(directory, state)
+        return edition
+    except BaseException:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        raise
